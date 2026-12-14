@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -16,6 +17,7 @@ import (
 	"gofitsv3/internal/debuglog"
 	"gofitsv3/internal/histogram"
 	"gofitsv3/internal/models"
+	"gofitsv3/internal/mosaic"
 	"gofitsv3/internal/processing"
 	"gofitsv3/internal/stretch"
 )
@@ -38,6 +40,14 @@ func (ws *composeWorkspace) startGeneration(onDone func()) {
 		if onDone != nil {
 			onDone()
 		}
+		return
+	}
+	// Only one render computes at a time. A request that arrives while one is
+	// running cancels it and waits for it to stop; further requests replace
+	// the waiting one. Dragging a slider therefore never stacks up renders,
+	// each holding its own image-size buffers.
+	if !ws.renderQueue.acquire(onDone) {
+		ws.renderGen.invalidate()
 		return
 	}
 	// Attach each source's current gentler-star-stretch model (or none while
@@ -99,6 +109,7 @@ func (ws *composeWorkspace) startGeneration(onDone func()) {
 	go func() {
 		start := time.Now()
 		debuglog.Log("compose refresh async: starting preview computation")
+		mosaic.LogMemory("compose refresh: start")
 		var data composePreviewData
 		if in.large {
 			for i := range data.Views {
@@ -145,7 +156,11 @@ func (ws *composeWorkspace) startGeneration(onDone func()) {
 			data.BlinkFrames = buildComposeBlinkFrames(ctx, imgSnapshot, blinkSourcesSnapshot, blinkSelectionSnapshot, data.Views)
 		}
 		debuglog.Log(fmt.Sprintf("compose refresh async: preview computation took %s", time.Since(start)))
+		mosaic.LogMemory("compose refresh: computed")
 		fyne.Do(func() {
+			// Runs after this result is applied or dropped: starts the
+			// request that was waiting for this render, if any.
+			defer ws.finishRender()
 			isCurrent := ws.renderGen.current(seq)
 			if !isCurrent || ctx.Err() != nil {
 				debuglog.Log("compose refresh async: skipped stale/canceled preview result")
@@ -184,6 +199,57 @@ func (ws *composeWorkspace) startGeneration(onDone func()) {
 			}
 		})
 	}()
+}
+
+// composeRenderQueue serialises preview renders: one running, at most one
+// waiting. The waiting request keeps the completion callbacks of every
+// request it replaced.
+type composeRenderQueue struct {
+	mu          sync.Mutex
+	busy        bool
+	pending     bool
+	pendingDone []func()
+}
+
+// acquire reports whether the caller may start a render now. When a render is
+// already running the request is recorded as waiting and acquire returns false.
+func (q *composeRenderQueue) acquire(onDone func()) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.busy {
+		q.pending = true
+		if onDone != nil {
+			q.pendingDone = append(q.pendingDone, onDone)
+		}
+		return false
+	}
+	q.busy = true
+	return true
+}
+
+// release marks the running render finished. It reports whether a request was
+// waiting and returns that request's completion callbacks.
+func (q *composeRenderQueue) release() (bool, []func()) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.busy = false
+	pending, done := q.pending, q.pendingDone
+	q.pending, q.pendingDone = false, nil
+	return pending, done
+}
+
+// finishRender ends the running render and starts the waiting one. It must be
+// called on the UI thread.
+func (ws *composeWorkspace) finishRender() {
+	pending, done := ws.renderQueue.release()
+	if !pending {
+		return
+	}
+	ws.startGeneration(func() {
+		for _, fn := range done {
+			fn()
+		}
+	})
 }
 
 func (ws *composeWorkspace) refresh() {
@@ -273,20 +339,6 @@ func (ws *composeWorkspace) composeRGB(ctx context.Context, in *composeRenderInp
 	lrgbSnapshot := in.lrgb
 	var weightedOverlays []processing.OverlayLayer
 	var artisticOverlays []processing.OverlayLayer
-	dedicated := lrgbSnapshot.dedicated
-	if dedicated == nil && lrgbSnapshot.settings.DedicatedLPath != "" {
-		img, err := loadImageFromPath(lrgbSnapshot.settings.DedicatedLPath)
-		if err != nil {
-			return nil, 0, 0, [3]histogram.Stats{}, fmt.Errorf("load dedicated luminance: %w", err)
-		}
-		applyChannelStateToImage(img, lrgbSnapshot.settings.DedicatedLState)
-		dedicated = img
-		ws.lrgbMu.Lock()
-		if composeLRGBPublishAllowed(ws.lrgbGeneration, lrgbSnapshot.generation, ws.lrgbSettings.DedicatedLPath, lrgbSnapshot.settings.DedicatedLPath) {
-			ws.dedicatedL = img
-		}
-		ws.lrgbMu.Unlock()
-	}
 	renderedSources := rendered
 	if renderedSources == nil {
 		var err error
@@ -299,6 +351,7 @@ func (ws *composeWorkspace) composeRGB(ctx context.Context, in *composeRenderInp
 		composeSources = processing.ApplyPSFMatching(composeSources, processing.PSFTarget{FWHMX: in.psf.TargetFWHMX, FWHMY: in.psf.TargetFWHMY}, in.psf.ProtectSaturated, in.psf.Saturation)
 	}
 	weightedOverlays, artisticOverlays = composeOverlaySources(renderedSources, composeSources, in.activeOverlayLayers(), nil)
+	lum := newComposeLuminanceStep(renderedSources, composeSources, in.activeOverlayLayers(), lrgbSnapshot.settings)
 	weightedCount := 0
 	for i := 0; i < 3 && i < len(composeSources); i++ {
 		if composeSources[i] != nil {
@@ -322,25 +375,8 @@ func (ws *composeWorkspace) composeRGB(ctx context.Context, in *composeRenderInp
 				return nil, 0, 0, [3]histogram.Stats{}, err
 			}
 		}
-		if dedicated != nil && lrgbSnapshot.settings.Enabled && lrgbSnapshot.settings.LuminanceWeight > 0 {
-			ld := processing.StretchedImageDataForReferenceGrid(dedicated, composeSources[1])
-			planes, err := processing.ComposeLRGB(ctx, rgb[0], rgb[1], rgb[2], ld.Pixels, w, h, processing.LRGBConfig{
-				LuminanceWeight: lrgbSnapshot.settings.LuminanceWeight, ChrominanceSmoothing: lrgbSnapshot.settings.ChrominanceSmoothing,
-				SyntheticWeights: lrgbSnapshot.settings.SyntheticWeights, UseDedicatedLuminance: true,
-			})
-			if err != nil {
-				return nil, 0, 0, [3]histogram.Stats{}, err
-			}
-			rgb = [3][]float32{planes[:w*h], planes[w*h : 2*w*h], planes[2*w*h:]}
-		} else if lrgbSnapshot.settings.Enabled {
-			planes, err := processing.ComposeLRGB(ctx, rgb[0], rgb[1], rgb[2], nil, w, h, processing.LRGBConfig{
-				LuminanceWeight: lrgbSnapshot.settings.LuminanceWeight, ChrominanceSmoothing: lrgbSnapshot.settings.ChrominanceSmoothing,
-				SyntheticWeights: lrgbSnapshot.settings.SyntheticWeights,
-			})
-			if err != nil {
-				return nil, 0, 0, [3]histogram.Stats{}, err
-			}
-			rgb = [3][]float32{planes[:w*h], planes[w*h : 2*w*h], planes[2*w*h:]}
+		if rgb, err = lum.applyPlanes(ctx, rgb, w, h); err != nil {
+			return nil, 0, 0, [3]histogram.Stats{}, err
 		}
 		b, err := processing.Float32RGBToRGBA(rgb, w, h)
 		if err != nil {
@@ -354,10 +390,11 @@ func (ws *composeWorkspace) composeRGB(ctx context.Context, in *composeRenderInp
 		if b, s, err = whitenComposeRGBA(ctx, in.buildStarNeutralizer, b, w, h, s); err != nil {
 			return nil, 0, 0, [3]histogram.Stats{}, err
 		}
-		if dedicated != nil {
-			b, _ = ws.applyDedicatedL(b, w, h, lrgbSnapshot.settings, dedicated)
-		} else if lrgbSnapshot.settings.Enabled {
-			b = processing.ApplyLRGBToRGBA(b, w, h, processing.LRGBConfig{LuminanceWeight: lrgbSnapshot.settings.LuminanceWeight, ChrominanceSmoothing: lrgbSnapshot.settings.ChrominanceSmoothing, SyntheticWeights: lrgbSnapshot.settings.SyntheticWeights})
+		if b, err = lum.applyRGBA(ctx, b, w, h); err != nil {
+			return nil, 0, 0, [3]histogram.Stats{}, err
+		}
+		if lum.usesLayer() {
+			s = processing.HistogramRGB(b)
 		}
 		return b, w, h, s, nil
 	}
@@ -366,10 +403,11 @@ func (ws *composeWorkspace) composeRGB(ctx context.Context, in *composeRenderInp
 	if b, s, err = whitenComposeRGBA(ctx, in.buildStarNeutralizer, b, w, h, s); err != nil {
 		return nil, 0, 0, [3]histogram.Stats{}, err
 	}
-	if dedicated != nil {
-		b, _ = ws.applyDedicatedL(b, w, h, lrgbSnapshot.settings, dedicated)
-	} else if lrgbSnapshot.settings.Enabled {
-		b = processing.ApplyLRGBToRGBA(b, w, h, processing.LRGBConfig{LuminanceWeight: lrgbSnapshot.settings.LuminanceWeight, ChrominanceSmoothing: lrgbSnapshot.settings.ChrominanceSmoothing, SyntheticWeights: lrgbSnapshot.settings.SyntheticWeights})
+	if b, err = lum.applyRGBA(ctx, b, w, h); err != nil {
+		return nil, 0, 0, [3]histogram.Stats{}, err
+	}
+	if lum.usesLayer() {
+		s = processing.HistogramRGB(b)
 	}
 	return b, w, h, s, nil
 }
@@ -396,6 +434,21 @@ func (ws *composeWorkspace) renderImage(ctx context.Context, in *composeRenderIn
 	// stretch it again. Untreated channels warp linear data as before.
 	treatment := img.StarTreatment
 	treated := false
+	raw := src
+	// A treated warp already in the cache is reused without recomputing the
+	// treated stretch, which is a full-image pass and a full-image buffer.
+	if treatment != nil && treatment.MatchesStretch(*img) {
+		ws.renderMu.Lock()
+		if idx < len(ws.renderCache) {
+			c := ws.renderCache[idx]
+			if c.pixels != nil && c.treated && c.treatment == treatment && sameFloatSlice(c.raw, raw) &&
+				c.dx == dx && c.dy == dy && c.rot == rot && c.hasAlign == hasAlign && c.align == align {
+				ws.renderMu.Unlock()
+				return treatedWarpClone(img, c.pixels), nil
+			}
+		}
+		ws.renderMu.Unlock()
+	}
 	if treatment != nil {
 		data, err := processing.TreatedStretchForSource(ctx, img)
 		if ctx.Err() != nil {
@@ -427,18 +480,43 @@ func (ws *composeWorkspace) renderImage(ctx context.Context, in *composeRenderIn
 		}
 		warpedPixels = processing.WarpImage(src, w, h, t)
 		ws.renderMu.Lock()
-		if idx < len(ws.renderCache) {
-			ws.renderCache[idx] = composeRenderCache{dx: dx, dy: dy, rot: rot, hasAlign: hasAlign, align: align, src: src, pixels: warpedPixels, treatment: treatment}
+		// Overlay layers sit past the three base channels; grow the cache so
+		// their warps are kept too.
+		for len(ws.renderCache) <= idx {
+			ws.renderCache = append(ws.renderCache, composeRenderCache{})
 		}
+		ws.renderCache[idx] = composeRenderCache{dx: dx, dy: dy, rot: rot, hasAlign: hasAlign, align: align, src: src, raw: raw, treated: treated, pixels: warpedPixels, treatment: treatment}
 		ws.renderMu.Unlock()
+	}
+	if treated {
+		return treatedWarpClone(img, warpedPixels), nil
 	}
 	warped := *img
 	warped.HDU.Data.Pixels = warpedPixels
-	if treated {
-		warped.Mode, warped.Background, warped.Peak, warped.ScaledPeak = stretch.Linear, 0, 1, 1
-		warped.StarTreatment = nil
-	}
 	return &warped, nil
+}
+
+// treatedWarpClone returns img carrying an already stretched, warped plane:
+// the clone has an identity stretch so the compositor does not stretch again.
+func treatedWarpClone(img *models.LoadedImage, pixels []float32) *models.LoadedImage {
+	warped := *img
+	warped.HDU.Data.Pixels = pixels
+	warped.Mode, warped.Background, warped.Peak, warped.ScaledPeak = stretch.Linear, 0, 1, 1
+	warped.StarTreatment = nil
+	return &warped
+}
+
+// clearRenderCaches drops the cached warps and the prepared blink frames, so
+// cleared channels do not stay in memory through them.
+func (ws *composeWorkspace) clearRenderCaches() {
+	ws.renderMu.Lock()
+	for i := range ws.renderCache {
+		ws.renderCache[i] = composeRenderCache{}
+	}
+	ws.renderMu.Unlock()
+	ws.blinkMu.Lock()
+	ws.blinkPrepared = nil
+	ws.blinkMu.Unlock()
 }
 
 // renderImages returns the offset-applied view of every slot in the snapshot.

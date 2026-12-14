@@ -26,7 +26,6 @@ type composeWorkspace struct {
 	viewports   []*viewport
 	headerWins  []fyne.Window
 	controlSets []*models.ChannelControl
-	dedicatedL  *models.LoadedImage
 	levels      *models.RgbLevels
 	levelsWin   *rgbLevelsWindow
 
@@ -39,7 +38,6 @@ type composeWorkspace struct {
 	starGeometryBlinkID string
 	starTreatments      *composeStarTreatments
 	lrgbMu              sync.RWMutex
-	lrgbGeneration      uint64
 
 	// --- rendering ---
 	suspendRefresh bool
@@ -48,6 +46,7 @@ type composeWorkspace struct {
 	modalJobs      jobGeneration // busy-dialog jobs (align, stretch, load, clean, export)
 	renderMu       sync.Mutex
 	renderCache    []composeRenderCache
+	renderQueue    composeRenderQueue // at most one render running, one waiting
 	latestRGBStats [3]histogram.Stats
 
 	// --- overlay layers ---

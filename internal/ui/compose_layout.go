@@ -7,6 +7,8 @@ import (
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/widget"
+
+	"gofitsv3/internal/features"
 )
 
 // buildMenus creates the Compose menu items (kept on ws where updateMenus
@@ -66,6 +68,7 @@ func (ws *composeWorkspace) buildMenus() []*fyne.Menu {
 	})
 	ws.matchStretchItem = fyne.NewMenuItem("Match Channel Stretch...", ws.showMatchStretchDialog)
 	addLayerItem := fyne.NewMenuItem("Add Colored Layer...", ws.addColoredLayer)
+	addLuminanceLayerItem := fyne.NewMenuItem("Add Luminance Layer...", ws.addLuminanceLayer)
 	ws.normalizeScaleItem = fyne.NewMenuItem("Normalize Scale to Channel 2", ws.normalizeScale)
 	ws.sendToEditItem = fyne.NewMenuItem("Send Composite to Edit", ws.sendToEdit)
 	ws.alignChannelsItem = fyne.NewMenuItem("Align to Channel 2", ws.alignChannels)
@@ -73,15 +76,8 @@ func (ws *composeWorkspace) buildMenus() []*fyne.Menu {
 	ws.resetDataItem = fyne.NewMenuItem("Reset Data (Undo Align & Clean)", ws.resetData)
 	psfItem := fyne.NewMenuItem("Match Channel PSF...", func() { showComposePSFDialog(ws.win, ws.imgs, ws.refresh, ws.largeMode, &ws.psfSettings) })
 	lrgbItem := fyne.NewMenuItem("LRGB Combination...", func() {
-		showComposeLRGBDialog(ws.win, &ws.lrgbSettings, func() {
-			ws.lrgbMu.Lock()
-			ws.lrgbGeneration++
-			ws.lrgbMu.Unlock()
-			ws.refresh()
-		}, &ws.lrgbMu)
+		showComposeLRGBDialog(ws.win, &ws.lrgbSettings, ws.refresh, &ws.lrgbMu)
 	})
-	loadDedicatedLItem := fyne.NewMenuItem("Load Dedicated L...", ws.loadDedicatedL)
-	clearDedicatedLItem := fyne.NewMenuItem("Clear Dedicated L", ws.clearDedicatedL)
 
 	// File: project I/O and handing the result off to other tabs / disk.
 	fileMenu := fyne.NewMenu("File",
@@ -94,7 +90,7 @@ func (ws *composeWorkspace) buildMenus() []*fyne.Menu {
 	)
 	// Compose: everything that acts on the channels themselves (merge of the
 	// former Channels and Process menus).
-	composeMenu := fyne.NewMenu("Compose",
+	composeItems := []*fyne.MenuItem{
 		ws.alignChannelsItem,
 		ws.cleanChannelsItem,
 		ws.resetDataItem,
@@ -105,16 +101,22 @@ func (ws *composeWorkspace) buildMenus() []*fyne.Menu {
 		psfItem,
 		lrgbItem,
 		composeWeightsItem,
-		starStretchItem,
-		whiteStarsItem,
-		starStretchPreviewItem,
-		createStarMapItem,
-		pickMissedStarsItem,
-		loadDedicatedLItem,
-		clearDedicatedLItem,
+	}
+	if features.Enabled(features.StarTools) {
+		composeItems = append(composeItems,
+			starStretchItem,
+			whiteStarsItem,
+			starStretchPreviewItem,
+			createStarMapItem,
+			pickMissedStarsItem,
+		)
+	}
+	composeItems = append(composeItems,
 		fyne.NewMenuItemSeparator(),
 		addLayerItem,
+		addLuminanceLayerItem,
 	)
+	composeMenu := fyne.NewMenu("Compose", composeItems...)
 	// View: display tuning plus the per-channel FITS header viewers/savers.
 	viewMenu := fyne.NewMenu("View",
 		fyne.NewMenuItem("RGB Levels...", ws.openLevels),
@@ -163,19 +165,23 @@ func (ws *composeWorkspace) buildLayout() fyne.CanvasObject {
 		widget.NewButton("Choose channels...", ws.chooseBlinkChannels),
 		ws.blinkStatus,
 		container.NewHBox(ws.measureCheck, widget.NewLabel("Measure composite")),
-		container.NewHBox(ws.starDiagCheck, widget.NewLabel("Star treatment diagnostics")),
-		clearBtn,
-		resetBtn,
 	)
+	if features.Enabled(features.StarTools) {
+		options.Add(container.NewHBox(ws.starDiagCheck, widget.NewLabel("Star treatment diagnostics")))
+	}
+	options.Add(clearBtn)
+	options.Add(resetBtn)
 	channels := container.NewVBox(
 		ws.magicAll,
 		container.NewHBox(ws.buildCompositeCheck, widget.NewLabel("Build color composite")),
 		widget.NewSeparator(),
 		ws.measureLabel,
-		ws.starDiagLabel,
-		widget.NewSeparator(),
-		channelTabs,
 	)
+	if features.Enabled(features.StarTools) {
+		channels.Add(ws.starDiagLabel)
+	}
+	channels.Add(widget.NewSeparator())
+	channels.Add(channelTabs)
 	controls := widget.NewAccordion(
 		widget.NewAccordionItem("Options", options),
 		widget.NewAccordionItem("Channels", channels),

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -344,6 +345,35 @@ func TestRejectsMalformedASDFBlockHeader(t *testing.T) {
 			}
 			if _, err := Open(p); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err=%v", err)
+			}
+		})
+	}
+}
+
+// The header is read in 256 KiB chunks; a "\n...\n" terminator split across a
+// chunk boundary at any offset must still be found.
+func TestOpenFindsHeaderTerminatorStraddlingReadChunk(t *testing.T) {
+	const chunk = 256 << 10
+	prefix := "#ASDF 1.0.0\n#ASDF_STANDARD 1.6.0\nasdf_standard: 1.6.0\ndata: !core/ndarray-1.0.0 {source: 0, datatype: float32, byteorder: little, shape: [2, 3]}\n#"
+	for shift := -5; shift <= 1; shift++ {
+		t.Run(fmt.Sprint(shift), func(t *testing.T) {
+			// The terminator's leading newline lands at chunk+shift.
+			pad := chunk + shift - len(prefix)
+			yaml := strings.TrimPrefix(prefix, "#ASDF 1.0.0\n#ASDF_STANDARD 1.6.0\n") + strings.Repeat("x", pad)
+			p := fixture(t, yaml, 0)
+			b, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if at := bytes.Index(b, []byte("\n...\n")); at != chunk+shift {
+				t.Fatalf("terminator at %d, want %d", at, chunk+shift)
+			}
+			d, err := Open(p)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			if d.Blocks[0].Offset != int64(chunk+shift+5) {
+				t.Fatalf("block offset %d, want %d", d.Blocks[0].Offset, chunk+shift+5)
 			}
 		})
 	}

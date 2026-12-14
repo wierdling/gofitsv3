@@ -15,8 +15,9 @@ import (
 
 // freeInputPixels releases the full-resolution SCI and ERR pixel arrays held by
 // every loaded input (and the reference baseline), keeping only lightweight
-// metadata (header, dimensions, transforms). This is called after a drizzle
-// build so the workspace does not pin one array per input in memory; the arrays
+// metadata (header, dimensions, transforms). This is called before a drizzle
+// build and after legacy alignment (through releaseInputPixels) so the
+// workspace does not pin one array per input in memory; the arrays
 // are reloaded on demand via ensureInputPixelsLoaded when alignment or the star
 // picker needs them.
 func (ws *mosaicWorkspace) freeInputPixels() {
@@ -30,6 +31,18 @@ func (ws *mosaicWorkspace) freeInputPixels() {
 		ws.state.referenceInput.ERRPixels = nil
 		ws.state.referenceInput.WeightPixels = nil
 	}
+}
+
+// releaseInputPixels frees the input pixel arrays when no loader holds the
+// input lock. It reports whether it did; a busy lock means a reload is running
+// and the arrays are left for that operation.
+func (ws *mosaicWorkspace) releaseInputPixels() bool {
+	if !ws.inputMu.TryLock() {
+		return false
+	}
+	defer ws.inputMu.Unlock()
+	ws.freeInputPixels()
+	return true
 }
 
 // ensureInputPixelsLoaded reloads pixel data for any input whose arrays were

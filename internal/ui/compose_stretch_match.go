@@ -84,12 +84,11 @@ func cloneLoadedImageForStretchMatch(img *models.LoadedImage) *models.LoadedImag
 	if img == nil {
 		return nil
 	}
+	// The match only reads pixels and writes stretch settings, so the clone
+	// shares the pixel slice; copying it cost one full plane per channel.
 	clone := *img
 	clone.HDU = img.HDU
 	clone.HDU.Data = img.HDU.Data
-	if img.HDU.Data.Pixels != nil {
-		clone.HDU.Data.Pixels = append([]float32(nil), img.HDU.Data.Pixels...)
-	}
 	return &clone
 }
 

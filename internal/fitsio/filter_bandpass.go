@@ -57,6 +57,12 @@ func ResolveFilterBandpass(primary, selectedHDU Header) FilterBandpass {
 	}
 
 	result := FilterBandpass{Name: name, Class: classifyFilterName(name)}
+	if wavelength, ok := romanWFIFilterNm(name); ok && isRomanWFI(primary, selectedHDU) {
+		result.WavelengthNm = wavelength
+		result.Origin = "Roman WFI filter table"
+		result.Confidence = "instrument convention"
+		return result
+	}
 	if name == "" {
 		result.Origin = "unresolved"
 		result.Confidence = "none"
@@ -108,7 +114,32 @@ func validPhotplam(header Header) (float64, bool) {
 	return wavelength / 10, true
 }
 
+// romanWFIFilters maps Roman WFI imaging filters (named without a band
+// suffix) to their approximate central wavelengths in nm.
+var romanWFIFilters = map[string]float64{
+	"F062": 620, "F087": 869, "F106": 1060, "F129": 1293,
+	"F146": 1464, "F158": 1577, "F184": 1842, "F213": 2125,
+}
+
+func romanWFIFilterNm(name string) (float64, bool) {
+	v, ok := romanWFIFilters[strings.ToUpper(strings.TrimSpace(name))]
+	return v, ok
+}
+
+func isRomanWFI(primary, selected Header) bool {
+	for _, h := range []Header{primary, selected} {
+		if strings.EqualFold(HeaderString(h, "TELESCOP"), "ROMAN") || strings.EqualFold(HeaderString(h, "INSTRUME"), "WFI") {
+			return true
+		}
+	}
+	return false
+}
+
 func classifyFilterName(name string) FilterBandClass {
+	if _, ok := romanWFIFilterNm(name); ok {
+		// All Roman WFI imaging filters are broad (F146 is extra-wide).
+		return FilterBandWide
+	}
 	match := filterBandpassPattern.FindStringSubmatch(strings.TrimSpace(name))
 	if match == nil {
 		return FilterBandUnknown

@@ -5,6 +5,9 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"time"
+
+	"fyne.io/fyne/v2"
 
 	"gofitsv3/internal/debuglog"
 	"gofitsv3/internal/fitsio"
@@ -34,13 +37,10 @@ func buildMosaicPreviewImageWithLevels(result *mosaic.Result, black, white, back
 		ScaledPeak: scaledPeak,
 		MTFMidtone: mtfMidtone,
 	}
-	debuglog.Log("buildMosaicPreviewImage: ApplyStretchParallel")
-	stretched, mask := processing.ApplyStretchParallel(img)
-	if mask == nil {
-		mask = make([]byte, len(stretched.Pixels))
-	}
-	debuglog.Log("buildMosaicPreviewImage: ToGrayRGBA")
-	rgba := processing.ToGrayRGBA(stretched, mask)
+	// One pass from the linear pixels to RGBA: no stretched float copy and no
+	// mask, which on a large mosaic are more than a canvas plane together.
+	debuglog.Log("buildMosaicPreviewImage: StretchToGrayRGBA")
+	rgba := processing.StretchToGrayRGBA(img)
 	debuglog.Log(fmt.Sprintf("buildMosaicPreviewImage: drawInputBorders (%d footprints)", len(result.InputFootprints)))
 	drawInputBorders(rgba, result.InputFootprints)
 	debuglog.Log("buildMosaicPreviewImage: done")
@@ -64,6 +64,14 @@ func drawInputBorders(img *image.RGBA, footprints [][4][2]float64) {
 // drawThickLine draws a line from a to b with the given thickness (in pixels)
 // using a simple perpendicular offset approach.
 func drawThickLine(img *image.RGBA, a, b [2]float64, thickness int, c color.RGBA) {
+	thickLinePixels(img.Bounds(), a, b, thickness, func(x, y int) {
+		img.SetRGBA(x, y, c)
+	})
+}
+
+// thickLinePixels calls visit for every pixel of a thick line from a to b
+// that lies inside bounds. A pixel can be visited more than once.
+func thickLinePixels(bounds image.Rectangle, a, b [2]float64, thickness int, visit func(x, y int)) {
 	dx := b[0] - a[0]
 	dy := b[1] - a[1]
 	length := math.Sqrt(dx*dx + dy*dy)
@@ -82,11 +90,108 @@ func drawThickLine(img *image.RGBA, a, b [2]float64, thickness int, c color.RGBA
 		for d := -half; d <= half; d += 0.5 {
 			ix := int(math.Round(cx + d*px))
 			iy := int(math.Round(cy + d*py))
-			if ix >= 0 && iy >= 0 && ix < img.Bounds().Max.X && iy < img.Bounds().Max.Y {
-				img.SetRGBA(ix, iy, c)
+			if ix >= 0 && iy >= 0 && ix < bounds.Max.X && iy < bounds.Max.Y {
+				visit(ix, iy)
 			}
 		}
 	}
+}
+
+// footprintOverlay draws footprint outlines onto an RGBA image in place and
+// can take them off again. It remembers only the outline pixels, so flashing
+// a footprint does not need a second copy of a mosaic-size preview.
+type footprintOverlay struct {
+	img     *image.RGBA
+	color   color.RGBA
+	offsets []int
+	saved   []color.RGBA
+}
+
+// newFootprintOverlay records the outline pixels of footprints on img and
+// their current colors. It does not draw.
+func newFootprintOverlay(img *image.RGBA, footprints [][4][2]float64, c color.RGBA) *footprintOverlay {
+	o := &footprintOverlay{img: img, color: c}
+	pairs := [4][2]int{{0, 1}, {1, 3}, {3, 2}, {2, 0}}
+	for _, fp := range footprints {
+		for _, p := range pairs {
+			thickLinePixels(img.Bounds(), fp[p[0]], fp[p[1]], 5, func(x, y int) {
+				o.offsets = append(o.offsets, img.PixOffset(x, y))
+				o.saved = append(o.saved, img.RGBAAt(x, y))
+			})
+		}
+	}
+	return o
+}
+
+func (o *footprintOverlay) show() {
+	for _, off := range o.offsets {
+		o.img.Pix[off], o.img.Pix[off+1], o.img.Pix[off+2], o.img.Pix[off+3] = o.color.R, o.color.G, o.color.B, o.color.A
+	}
+}
+
+func (o *footprintOverlay) hide() {
+	for i, off := range o.offsets {
+		c := o.saved[i]
+		o.img.Pix[off], o.img.Pix[off+1], o.img.Pix[off+2], o.img.Pix[off+3] = c.R, c.G, c.B, c.A
+	}
+}
+
+// flashInputFootprint blinks the outline of one input on the mosaic preview.
+// It must be called on the UI thread. The outline is drawn on the displayed
+// image itself and removed again, and the flash stops if the preview is
+// replaced meanwhile.
+func (ws *mosaicWorkspace) flashInputFootprint(index int) {
+	result := ws.state.result
+	if result == nil || ws.activePicker != nil || ws.activeMeasure != nil || index < 0 || index >= len(ws.state.inputs) {
+		return
+	}
+	img, ok := ws.preview.Image.(*image.RGBA)
+	if !ok || img.Bounds().Dx() != result.Width || img.Bounds().Dy() != result.Height {
+		return
+	}
+	inputPath := mosaic.InputKey(ws.state.inputs[index])
+	var fps [][4][2]float64
+	for fi, fp := range result.InputFootprints {
+		if fi < len(result.InputFootprintPaths) && result.InputFootprintPaths[fi] == inputPath {
+			fps = append(fps, fp)
+		}
+	}
+	if len(fps) == 0 {
+		return
+	}
+	overlay := newFootprintOverlay(img, fps, color.RGBA{R: 250, G: 128, B: 114, A: 255})
+	// set draws or removes the outline, and reports false once the preview
+	// shows a different image.
+	set := func(visible bool) bool {
+		current := false
+		fyne.DoAndWait(func() {
+			if ws.preview.Image != image.Image(img) {
+				return
+			}
+			current = true
+			if visible {
+				overlay.show()
+			} else {
+				overlay.hide()
+			}
+			ws.preview.Refresh()
+		})
+		return current
+	}
+	go func() {
+		for i := 0; i < 3; i++ {
+			if !set(true) {
+				return
+			}
+			time.Sleep(500 * time.Millisecond)
+			if !set(false) {
+				return
+			}
+			if i < 2 {
+				time.Sleep(500 * time.Millisecond)
+			}
+		}
+	}()
 }
 
 // centroidNearPreview finds the flux-weighted centroid of the nearest bright

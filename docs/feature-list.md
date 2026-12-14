@@ -1,10 +1,16 @@
 # GoFitsV3 Feature Inventory
 
-Examine supports read-only JWST ASDF 1.0 / Standard 1.6 ImageModel files with embedded, uncompressed 2-D image arrays. The `data`, uncertainty, and DQ planes are available for display with source metadata. Validated JWST MIRI/MIRIMAGE and NIRCam module-B (`NRCB1`-`NRCB4`, `NRCBLONG`) ASDF profiles can also be loaded as Mosaic/drizzle inputs: native GWCS is evaluated per detector pixel for placement and alignment, while the saved mosaic uses a FITS TAN output WCS. Unknown instruments (including future Roman profiles), detectors, or incomplete GWCS models remain Examine-only until explicitly registered; ASDF writing remains unsupported.
+Examine supports read-only ASDF 1.0 / Standard 1.6 files in two layouts: the JWST ImageModel and the Roman WFI `wfi_image` model (Level-2 `_cal.asdf`). Embedded 2-D arrays may be uncompressed or lz4-compressed; float16 uncertainty planes are decoded. The `data`, uncertainty, and DQ planes are available for display with source metadata. Validated JWST MIRI/MIRIMAGE, NIRCam module-B (`NRCB1`-`NRCB4`, `NRCBLONG`), and Roman WFI (`WFI01`-`WFI18`) ASDF profiles can also be loaded as Mosaic/drizzle inputs: native GWCS is evaluated per detector pixel for placement and alignment, while the saved mosaic uses a FITS TAN output WCS. Unknown instruments, detectors, or incomplete GWCS models remain Examine-only until explicitly registered; other ASDF compression codecs and ASDF writing remain unsupported.
 
 This document is a comparison-oriented inventory of features implemented in the GoFitsV3 desktop application as of August 28, 2026. It is organized by what a user is trying to accomplish, rather than by source package. The four primary workspaces are **Mosaic (drizzle)**, **Examine**, **Compose**, and **Edit**.
 
 GoFitsV3 is aimed at producing visually compelling astronomy images from calibrated FITS data, especially Hubble and selected JWST imaging products. It is not presented as a replacement for a mission calibration pipeline or as a photometry/astrometry package. Where an exposed control is disabled, reserved, or subject to an important limitation, that is called out explicitly so this inventory can be used fairly when comparing GoFitsV3 with other programs.
+
+## Experimental features (off by default)
+
+Unfinished capabilities are hidden behind feature flags. A flag is off unless its compiled default in `internal/features/features.go` is changed, the preference `feature.<name>` is `on`, or the environment variable `GOFITS_FEATURES` lists it (comma-separated names, a leading `-` turns one off). Flags are read once at startup.
+
+- `star-tools`: the Compose star tools described below — **Create Star Map**, **Pick Missed Stars**, **Gentler Star Stretch...**, **White Stars...**, **Gentler Star Stretch Preview...**, and the **Star treatment diagnostics** option. With the flag off these menu items and the option are not shown, and Gentler Star Stretch and White Stars settings saved in a Compose project are not applied to the composite, channel tiles, exports, or Send to Edit; the settings are kept and written back when the project is saved. The `starmap` and `starstretch` command-line tools are unaffected.
 
 ## Drizzle / Mosaic — align and combine calibrated exposures
 
@@ -14,10 +20,15 @@ GoFitsV3 is aimed at producing visually compelling astronomy images from calibra
 - Adds every supported FITS file from a selected directory.
 - Scans a directory and builds a selectable filter batch using FITS metadata.
 - Shows a metadata-only, numbered drizzle-footprint preview in the Add Filter Batch dialog so overlapping source files can be checkbox-selected before loading; invalid or missing WCS inputs remain listed with a warning and no outline.
+- Exports the checked Add Filter Batch file names (one base name per line, dialog order) to a text file so large selections can be checked against an expected file list.
 - Filters batch candidates by filter, proposal ID, exposure time, instrument, observation-date range, and product type.
-- Recognizes Hubble `_flt` and `_flc` products and JWST `_cal` products during batch discovery.
+- Recognizes Hubble `_flt` and `_flc` products and JWST and Roman WFI `_cal` products during batch discovery. Roman WFI files group by `optical_element` (for example `F146`) with instrument `WFI`, program, exposure time, and start date.
+- Orders a loaded all-Roman-WFI input list by exposure, then detector (`WFI01`-`WFI18`), instead of the spatial grouping used for other instruments, which would pair each detector with its dither in the other exposures. Exposures run nearest first: the reference input's own exposure, then the others by how far their boresight pointing (`meta.pointing.ra_v1`/`dec_v1`) lies from the reference exposure's, which is how far `WFI01` moved and works when an exposure's files do not include `WFI01`. Files without boresight metadata fall back to comparing `WFI01` positions (the reference exposure's lowest detector when it has no `WFI01`); exposures missing that detector then go last by name. The reference input stays first.
+- Files that cannot be read during batch discovery are logged with their error, and an empty result names the count and first error instead of failing silently.
+- When files fail to load into Mosaic, the load summary dialog gives the failure count and names up to 10 files with their errors; the remaining files still load.
 - Loads multi-extension FITS images and treats individual `SCI` extensions/chips as drizzle inputs.
 - Allows input frames to be reordered, included/excluded, and locked against later offset changes.
+- Opens the Input Frames window at 95% of the screen width (Windows; 960 units elsewhere) with full, untruncated file names; the grid scrolls horizontally when wider than the window.
 - Displays input name, observation date, exposure time, load/processing status, offsets, rotation, and inclusion state.
 - Supports per-frame manual X/Y offsets and rotation, with an Apply action and a footprint-flash preview.
 - Can use a separate FITS image as a reference-only baseline; its pixels are not combined into the result.
@@ -25,6 +36,8 @@ GoFitsV3 is aimed at producing visually compelling astronomy images from calibra
 - Allows the reference baseline and all loaded inputs to be cleared independently.
 
 ### Star maps
+
+Experimental: the desktop entries are shown only with the `star-tools` feature flag on (see Experimental features).
 
 - Creates per-mosaic, dimensionless soft star-selection masks in the source directory's `working/` folder through **Create Star Map** in the Compose menu.
 - Uses local background/contrast, analytic stellar-profile fitting and an empirical radial-profile consistency check when enough isolated seeds exist. Leaves the alignment detector unchanged.
@@ -43,7 +56,9 @@ GoFitsV3 is aimed at producing visually compelling astronomy images from calibra
 - Reads `SCI`, matching `DQ`, `ERR`, and applicable weight data on a per-chip basis.
 - Uses WCS for initial placement, including CD/PC matrix geometry and SIP distortion where present.
 - Reads HST detector-to-image distortion lookup tables (`D2IMARR`) when available.
-- Applies detector-specific DQ masks before processing; HST bad pixels are repaired and unusable JWST pixels are excluded.
+- Applies detector-specific DQ masks before processing; HST bad pixels are repaired and unusable JWST and Roman pixels (`DO_NOT_USE`, `NON_SCIENCE`) are excluded.
+- Detects alignment stars in Roman WFI frames with relaxed compact-peak cosmic-ray tests, because the Roman PSF is narrower than a 0.11"/px pixel in the blue filters (F062 and similar) and the pipeline already removes cosmic rays. Other instruments keep the default tests.
+- Converts Roman WFI science and error planes from DN/s to MJy/sr at load with each detector's own `conversion_megajanskys` factor, so the 18 detectors share one physical scale before alignment and drizzle; Roman mosaics are written with `BUNIT = 'MJy/sr'`. Each factor's own calibration uncertainty (a few percent) is not removed.
 - Uses detector metadata and WCS-derived plate scales for output-scale selection.
 - Has explicit detector profiles for:
   - HST WFC3/IR and WFC3/UVIS.
@@ -51,6 +66,7 @@ GoFitsV3 is aimed at producing visually compelling astronomy images from calibra
   - HST WFPC2 PC/WF multi-chip data.
   - JWST MIRI imaging (`MIRI` / `MIRIMAGE`) and NIRCam module-B imaging (`NIRCAM` / `NRCB1`-`NRCB4`, `NRCBLONG`) when native GWCS is present.
   - JWST NIRCam short-wave detectors NRCA1–4 and NRCB1–4, and long-wave NRCALONG/NRCBLONG.
+  - Roman WFI imaging (`WFI` / `WFI01`-`WFI18`, Level-2 `_cal.asdf`) with native GWCS, including the TweakReg `v2v3corr` correction. Distortion coefficients are read whether the file stores them in binary blocks or inline in the YAML tree (newer pipeline builds). Grism and prism data are not supported.
 - Falls back to a conservative generic single-chip profile for unrecognized instruments; this is not the same as explicit instrument support.
 - Streams chip data from disk where supported to bound memory use on large datasets.
 
@@ -67,6 +83,7 @@ GoFitsV3 is aimed at producing visually compelling astronomy images from calibra
   - Exposure time.
   - `ERR` inverse variance.
 - Can normalize mixed-native-scale chips by mapped pixel area to preserve surface brightness, notably for WFPC2 PC/WF data.
+- Optionally fills fully saturated star cores of Roman WFI and JWST ASDF inputs (pixels flagged `SATURATED` and `DO_NOT_USE`) with the brightest valid pixel touching each core, so they drizzle as flat tops instead of empty holes. Off by default; the filled values are not photometric, alignment still ignores them, and FITS inputs are unaffected.
 - Optionally saves diagnostic mosaic layers alongside the SCI image: accumulated `WHT`, per-pixel `NCONTRIB`, exposure provenance `CTX`, cosmic-ray `CRMASK`, `DQ`, fitted `SKYMODEL`, and `SEAM` planes. The option is off by default so legacy output remains unchanged.
 
 ### Automatic and manual registration
@@ -80,11 +97,18 @@ GoFitsV3 is aimed at producing visually compelling astronomy images from calibra
   - Legacy general affine alignment.
 - Configures star-match search radius in arcseconds.
 - Configures how many leading images are treated as pre-aligned references; a target can align to whichever reference it overlaps.
+- Aligns each Roman WFI exposure's detectors (`WFI01`-`WFI18`) as one unit in the TweakReg modes when every input is a Roman WFI detector (on by default; **Alignment Settings > Roman WFI**). The stars of all detectors are mapped through each detector's own GWCS into reference pixels and pooled, and one transform is fitted per exposure and applied to every detector; nothing is resampled and no merged file is written. The pooled fit drops stars within 3 px of a detector edge and is refined by a 3-sigma-clipped least-squares fit over every paired star. An exposure fit must be corroborated by at least 12 paired stars with an RMS of at most 1 reference pixel, or it is refused. Exposures that do not overlap the reference align through an overlapping aligned exposure; an exposure that cannot be fitted falls back to per-detector alignment. Each detector is then checked against independent stars (the reference baseline, or other exposures): a detector whose own stars disagree by more than 0.5 px (at least 5 matched stars) gets its own correction on top of the exposure's, when that fit passes the usual checks and lowers its residual. Grouped exposures are held fixed in the global bundle adjustment. The alignment results show the exposure, the detector check, and whether the detector was refined (also in the CSV).
+- At the end of a Roman WFI alignment, lists every exposure that does not have all 18 detectors: missing (no file loaded), unreadable, or excluded detectors, on a **Coverage** tab of the results window. Incomplete exposures still align with the detectors they have.
+- Frames that fail to match a reference directly align through an already-aligned overlapping frame. A direct fit that passes only on the retry with the full, unfiltered star catalog is held back: a fit through an overlapping aligned frame replaces it when one exists, because a handful of false matches in a sparse catalog can pass every check.
+- Extracts alignment stars from Roman images (WFI `_cal` files and Roman drizzles, `TELESCOP = ROMAN`) without the compact-peak cosmic-ray tests, which reject undersampled stars: a 0.44"/px F062 drizzle used as an external reference gave 5192 stars instead of 723.
+- Detectors aligned with their Roman exposure are judged in the results by the exposure's pooled fit (stars and RMS), since one detector's footprint may hold only a few reference stars.
 - Streams catalogs/pixels in the TweakReg-style modes rather than retaining all full-resolution images.
 - For multi-tile external reference baselines, matches each target against reference stars in its projected footprint; if cross-frame consensus over-filters a narrowband catalog, retries with the retained candidate catalog under the same transform-safety checks.
-- Shows per-frame alignment results before applying them, including X/Y offset, rotation, and failed matches.
+- Shows alignment results before applying them in one window with tabs: **Failed**, **Needs review** and **Succeeded** (with counts), plus **Coverage** for incomplete Roman exposures. Each frame is one line (matched stars, RMS, centre shift, rotation, route); clicking a line opens its diagnostics. The window opens on Failed when anything failed, else on Needs review when anything needs review. Succeeded is sorted worst RMS first.
+- Marks a successful alignment as needing review, with the reasons, when the estimator warned (weak solution, clustered stars); fewer than 10 stars matched in the final check; catalog support under half the run's median; RMS above 1 px, or above 3x the run's median RMS (and 0.1 px); a centre shift or rotation more than 5 robust deviations from the run's typical correction; the fit went through another frame (chain) with fewer than 30 stars, or passed only on the raw-catalog retry; or a Roman detector was refined on its own or disagrees with its exposure by more than 0.5 px. Run-relative limits apply only when at least 5 frames were fitted. Needs-review rows start unchecked.
+- **Review…** on the Needs review tab opens a window that steps through those frames. It blinks the frame, at its new alignment, against the image it was aligned to (the reference, the chain frame, or for pooled Roman fits the reference detector that overlaps it most), over their shared overlap, alongside nine full-resolution star close-ups that blink with it and the residual plot. **Accept** and **Reject** set the frame's Apply check and move to the next one. Frames load in the background and the next frame is prepared while the current one is shown.
 - Provides an alignment diagnostics report for each result: detected/matched/accepted/rejected star counts, X/Y/radial RMS, median and maximum residual, RANSAC inlier percentage, transform decomposition and affine matrix, RScale-versus-affine comparison, residual samples, and warnings for weak, clustered, or overfit solutions.
-- Allows successful alignment results to be selectively applied.
+- Allows successful alignment results to be selectively applied (Select all / Select none per tab; failed rows cannot be applied).
 - Exports alignment results to CSV.
 - Supports manual reference-star selection when automatic matching needs guidance.
 - Saves and reloads selected-star sets.
@@ -132,6 +156,8 @@ GoFitsV3 is aimed at producing visually compelling astronomy images from calibra
 ### Drizzle, resampling, rejection, and output
 
 - Builds a WCS-aware mosaic/output canvas from one or more included inputs.
+- Limits the output canvas by installed physical memory: the two output buffers (8 bytes per pixel) may use 75% of it, so 8 GB allows about 800 megapixels and 12 GB about 1,200. When memory cannot be read (platforms other than Windows and Linux) the limit is 500 megapixels. A canvas over the limit is rejected with its size and the limit.
+- Asks for confirmation, showing the canvas size and memory needed, before building a canvas above 2,000 megapixels that still fits in memory.
 - Supports output scale as either a direct arcseconds-per-pixel value or an output/input scale multiplier.
 - Provides plate-scale presets for recognized HST/JWST detectors and an automatic “match finest input” choice.
 - Configures `pixfrac` from greater than zero through 1.0.
@@ -152,10 +178,13 @@ GoFitsV3 is aimed at producing visually compelling astronomy images from calibra
 - Can save aligned/debug chip FITS files to an optional debug-output directory.
 - Can automatically save the full floating-point result as `<filter>_preview.fits` when Save Preview is enabled; this requires inputs from one directory and one filter.
 - Shows a stretched mosaic preview, histogram, mean, standard deviation, and image dimensions.
+- Starting a build clears the previous mosaic and its preview first to free memory, so a cancelled or failed build leaves the preview empty. Saving the drizzle FITS runs in the background with a progress dialog.
+- Limits the Go heap to 80% of physical memory at startup (a `GOMEMLIMIT` environment variable overrides it).
 - Preview stretches: Linear, Log, Asinh, Square Root, Histogram Equalization, and MTF.
 - Preview level tools: manual background/peak/scaled peak/black/white, Auto Scaling, Auto MTF, and Magic presets (Balanced, Nebula, Galaxy).
 - Preview zoom includes fit, fixed percentages from 6% through 400%, custom percentage, and step zoom.
 - Saves the completed mosaic as a floating-point FITS image with output WCS metadata.
+- Saves the completed mosaic as an 8-bit grayscale PNG (**Save PNG**) at full mosaic resolution, using the levels and stretch mode currently shown in the preview. The preview's input-footprint borders are not written. The PNG carries no WCS and is not a substitute for the drizzle FITS that Compose loads.
 - Reference-only baselines contribute output WCS geometry only; exposure and provenance metadata come from the first combined science input.
 - Sends the in-memory result directly to Examine.
 - Opens a separate blinker over saved debug/aligned FITS outputs.
@@ -176,7 +205,7 @@ GoFitsV3 is aimed at producing visually compelling astronomy images from calibra
 
 ### Loading and navigation
 
-- Loads `.fits`, `.fit`, `.fts`, and supported JWST `.asdf` files.
+- Loads `.fits`, `.fit`, `.fts`, and supported JWST and Roman WFI `.asdf` files. Examine and Compose show Roman ASDF pixels in their native DN/s; only Mosaic converts to MJy/sr.
 - Lists every supported FITS image HDU and every supported ASDF image plane, with format-neutral stable selection identities.
 - Reloads the current file from disk while preserving each plane's stretch settings and the selected plane when possible; decoding runs in the background.
 - Receives a Mosaic result directly without an intermediate save/reload.
@@ -248,11 +277,12 @@ GoFitsV3 is aimed at producing visually compelling astronomy images from calibra
 - Offers Auto, Weighted multi-channel, and Artistic overlays composition modes; Auto uses weighted mixing when four or more sources are loaded while retaining artistic behavior for three-filter sets.
 - Provides editable non-negative RGB contribution weights for every loaded base channel and overlay. Weights persist by stable overlay identity and filter-set custom colors seed their initial values.
 - Provides an editable wideband cross-mix preset (default 8%, bounded to 0–50%) that blends each blue/green/red base filter into neighboring color outputs while preserving overlay weights and selecting explicit Weighted mode.
-- Provides a wavelength-aware Compose color-mapping preset for arbitrary two-or-more filter sets. It uses valid FITS `PHOTPLAM` metadata or supported filter-name detection, accounts for unequal wavelength spacing, keeps continuum columns neutral, and shares one editable aggregate accent budget across narrowband sources. Resolved wavelengths and RGB weights are shown for manual correction; the generated values are persisted as stable-ID Weighted mix settings.
+- Provides a wavelength-aware Compose color-mapping preset for arbitrary two-or-more filter sets. It uses valid FITS `PHOTPLAM` metadata or supported filter-name detection (including the suffix-less Roman WFI filters `F062`-`F213` when the header identifies Roman/WFI), accounts for unequal wavelength spacing, keeps continuum columns neutral, and shares one editable aggregate accent budget across narrowband sources. Resolved wavelengths and RGB weights are shown for manual correction; the generated values are persisted as stable-ID Weighted mix settings.
 - Offers optional White Stars treatment from a reviewed reference star map, with per-star diagnostic reasons. Force process closes the diagnostic dialog before refreshing the composite. Forced overrides survive White Stars setting changes and project save/reopen, including when whitening is temporarily disabled; changing the reference source clears its catalog-specific overrides.
 - Applies per-channel RGB output levels in a separate levels window.
-- Supports optional LRGB-style combination with a dedicated luminance FITS input or synthetic luminance from selected RGB filters, adjustable luminance contribution, and chrominance-only smoothing that preserves luminance detail. Dedicated-L and LRGB settings persist in Compose projects. Disk-backed Compose rejects enabled LRGB with an actionable error until bounded LRGB processing is available, preventing a silently different render.
+- Supports optional LRGB-style combination with a luminance layer or synthetic luminance from selected RGB filters, adjustable luminance contribution, and chrominance-only smoothing that preserves luminance detail. LRGB settings persist in Compose projects. Normal and disk-backed Compose apply the same LRGB math; disk-backed Compose runs it in a bounded row-streaming pass, with a rolling window of rows for chrominance smoothing.
 - Adds custom-colored layers with independently adjustable RGB tint, opacity, and highlight protection; overlays are blended into the composite.
+- A layer can instead be the luminance layer (role selector in the layer window, or **Compose > Add Luminance Layer...**): its stretched image, with the layer's alignment and Manual Offset, replaces the composite's luminance at the layer's "L contribution" while the channels and coloured layers keep supplying colour. One luminance layer at a time; it takes precedence over synthetic LRGB, is not tinted, blended or colour-mixed, and is saved with the project. Works in normal and disk-backed Compose; disk-backed Compose applies it in a bounded row-streaming pass. The former separate Dedicated L input (**Load Dedicated L...** / **Clear Dedicated L**) is replaced by the luminance layer; a project saved with a Dedicated L loads it as a luminance layer whose L contribution is the saved luminance weight.
 - Displays a color legend describing base filters and active overlay colors.
 - Color legends can be added to Edit as one draggable overlay, resized from 100–600%, and flattened into every export format.
 - Measures the composite with a two-point pixel ruler.
@@ -271,7 +301,8 @@ GoFitsV3 is aimed at producing visually compelling astronomy images from calibra
 
 - Saves and loads Compose projects, including base-channel files, stretch settings, transforms, RGB levels, overlay layers, colors/opacity/highlight protection, composition mode, and stable per-source weighted-mix settings.
 - Exports the composed RGB image directly.
-- Sends the composite directly to Edit.
+- Sends the composite directly to Edit; the in-memory composite is rendered in the background with a cancellable progress dialog. In-memory Reset Data and Save Channel Gray also run in the background with a progress dialog.
+- Preview refreshes are serialized: a change made while a refresh is running cancels it and one new refresh follows, so dragging a control does not stack up renders.
 - Direct Compose and Edit exports support:
   - PNG at 8-bit or 16-bit depth.
 - JPEG with quality from 1–100.
@@ -323,7 +354,7 @@ GoFitsV3 is aimed at producing visually compelling astronomy images from calibra
 - Mosaic includes a cancellable Gemini GMOS Calibration action that discovers compatible bias, twilight-flat, and BPM files, rejects incomplete selections, and atomically reloads the current GMOS science workspace. An external reference baseline remains geometry-only and is preserved unchanged during calibration. Saved Mosaic projects and Drizzle Queue jobs restore and apply the same validated recipe before combining inputs.
 - The program is optimized for aesthetic image production. Some options, especially disconnected-background equalization and manual/artifact cleanup, are intentionally non-photometric.
 - Cosmic-ray rejection is a multi-exposure drizzle feature and works best with comparable overlapping frames; it is not a general single-image cosmic-ray removal pipeline.
-- Explicit detector support is concentrated on the HST and JWST imagers listed above. Generic FITS files may load, but instrument-specific scale, chip, distortion, and DQ behavior is not guaranteed.
+- Explicit detector support is concentrated on the HST, JWST, and Roman WFI imagers listed above. Generic FITS files may load, but instrument-specific scale, chip, distortion, and DQ behavior is not guaranteed.
 - The application provides image statistics, headers, pixel coordinates, and pixel-distance measurements, but does not claim catalog querying, source photometry, astrometric solving, spectral analysis, deconvolution, or scientific uncertainty propagation through final Edit output.
 - Project files are local JSON files; no cloud catalog, collaboration, or remote archive integration is implemented in the desktop workflow.
 

@@ -59,3 +59,34 @@ func TestWriteAlignmentResidualCSV(t *testing.T) {
 		t.Fatalf("unexpected residual CSV: %q", out.String())
 	}
 }
+
+func TestRomanCoverageMessageListsIncompleteExposures(t *testing.T) {
+	if got := romanCoverageMessage(nil); got != "" {
+		t.Fatalf("complete coverage message = %q, want empty", got)
+	}
+	lines := []string{"r0108303005001002004_0001 F062: missing WFI18; unreadable WFI06"}
+	got := romanCoverageMessage(lines)
+	if !strings.HasPrefix(got, "1 Roman WFI exposure(s) did not have all 18 detectors:") || !strings.Contains(got, lines[0]) {
+		t.Fatalf("message = %q", got)
+	}
+}
+
+func TestAlignmentResultsShowExposureGroup(t *testing.T) {
+	grouped := mosaic.StarAlignmentResult{Applied: true, ExposureGroup: "r0108303005001002004_0001", GroupMembers: 18, DetectorCheckStars: 40, DetectorOffsetPx: 0.02}
+	refined := grouped
+	refined.DetectorRefined = true
+	if alignmentGroupSuffix(mosaic.StarAlignmentResult{Applied: true}) != "" || alignmentGroupSuffix(grouped) != "  [exposure]" || alignmentGroupSuffix(refined) != "  [exposure, detector refined]" {
+		t.Fatal("unexpected row suffixes")
+	}
+	if text := alignmentDiagnosticsText(refined); !strings.Contains(text, "Aligned with exposure r0108303005001002004_0001 (18 detectors)") || !strings.Contains(text, "detector refined on its own") {
+		t.Fatalf("diagnostics = %q", text)
+	}
+	var out bytes.Buffer
+	if err := writeAlignmentCSV(&out, []alignmentResultRow{{stateIdx: 0, result: refined}}, []mosaic.Input{{Path: "r_wfi03.asdf"}}); err != nil {
+		t.Fatal(err)
+	}
+	got := strings.ReplaceAll(out.String(), "\r\n", "\n")
+	if !strings.Contains(got, "exposure_group,detector_check_stars,detector_offset_px,detector_refined") || !strings.Contains(got, ",r0108303005001002004_0001,40,0.02,true") {
+		t.Fatalf("CSV = %q", got)
+	}
+}

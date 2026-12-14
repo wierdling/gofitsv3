@@ -85,11 +85,7 @@ func (ws *composeWorkspace) snapshotRenderInput() *composeRenderInput {
 		in.levels = *ws.levels
 	}
 	ws.lrgbMu.RLock()
-	in.lrgb = composeLRGBSnapshot{settings: ws.lrgbSettings, generation: ws.lrgbGeneration}
-	if ws.dedicatedL != nil {
-		c := *ws.dedicatedL
-		in.lrgb.dedicated = &c
-	}
+	in.lrgb = composeLRGBSnapshot{settings: ws.lrgbSettings}
 	ws.lrgbMu.RUnlock()
 	in.whitening = ws.snapshotWhitening(in)
 	if in.large {

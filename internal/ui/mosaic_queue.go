@@ -302,17 +302,22 @@ func alignLoadedProject(ctx context.Context, inputs []mosaic.Input, reference *m
 	if reference != nil {
 		numRefs = 1
 	}
-	results, err := mosaic.AlignInputsByStarsWithMode(alignInputs, numRefs, mode, settings.SearchRadiusArcsec, mosaic.AlignProgress{
-		Ctx: ctx,
-		Progress: func(done, total int) {
-			if progress != nil {
-				progress("Aligning", done, total)
-			}
+	report, err := mosaic.AlignInputsByStarsReport(alignInputs, numRefs, mode, settings.SearchRadiusArcsec, mosaic.AlignOptions{
+		Progress: mosaic.AlignProgress{
+			Ctx: ctx,
+			Progress: func(done, total int) {
+				if progress != nil {
+					progress("Aligning", done, total)
+				}
+			},
 		},
+		ByExposure: !settings.AlignRomanDetectorsSeparately,
 	})
 	if err != nil {
 		return err
 	}
+	results := report.Results
+	logRomanCoverage("drizzleQueue", mosaic.FormatRomanExposureCoverage(mosaic.RomanCoverageForState(inputs, report.Coverage)))
 	resultOffset := 0
 	if reference != nil {
 		resultOffset = 1

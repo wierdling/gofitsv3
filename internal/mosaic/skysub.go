@@ -228,7 +228,7 @@ func planSkysub(planned []plannedInput, opts Options) (skyOffset []float64, skyP
 			if opts.cancelled() != nil {
 				return
 			}
-			pixels, _, _, perr := prepareFramePixels(planned[i], opts, 0, skyPlane{})
+			pixels, _, _, perr := prepareFramePixels(planned[i], opts.withoutAuxPlanes(), 0, skyPlane{})
 			if perr != nil {
 				skyErrMu.Lock()
 				if skyErr == nil {
@@ -255,7 +255,7 @@ func planSkysub(planned []plannedInput, opts Options) (skyOffset []float64, skyP
 			}
 			rawSky[i] = sky
 			if needMaps {
-				maps[i] = buildOverlapSampleMap(planned[i], pixels, options)
+				maps[i] = buildOverlapSampleMap(planned[i].withPixelMapGrid(), pixels, options)
 			}
 		}(i)
 	}
@@ -730,30 +730,35 @@ func computeMatchedSkyOffsets(planned []plannedInput, maps []map[int64]float64, 
 func computeMatchedSkyOffsetsWithComponents(planned []plannedInput, maps []map[int64]float64, options SkysubOptions) ([]float64, []bool, [][]int) {
 	offsets := make([]float64, len(planned))
 	matched := make([]bool, len(planned))
-	edges := make([]skyEdge, 0)
-	for i := 0; i < len(planned); i++ {
-		if planned[i].input.ReferenceOnly || len(maps[i]) == 0 {
-			continue
+	// Only pairs whose sample maps can share a cell are compared, on all CPUs;
+	// edges are then collected in pair order, so the result does not depend on
+	// the worker count.
+	pairs := skyOverlapPairs(planned, maps)
+	found := make([]skyEdge, len(pairs))
+	usable := make([]bool, len(pairs))
+	parallelFor(len(pairs), cpuWorkers(), func(k int) {
+		i, j := pairs[k][0], pairs[k][1]
+		diffs := overlapDiffsForEdge(maps[i], maps[j])
+		if len(diffs) < skyMinOverlapCells {
+			return
 		}
-		for j := i + 1; j < len(planned); j++ {
-			if planned[j].input.ReferenceOnly || len(maps[j]) == 0 {
-				continue
-			}
-			diffs := overlapDiffsForEdge(maps[i], maps[j])
-			if len(diffs) < skyMinOverlapCells {
-				continue
-			}
-			delta, err := estimateSkyFromValues(diffs, options)
-			if err != nil {
-				continue
-			}
-			// Weight each edge by its overlap support so well-measured interior
-			// edges dominate the solve and edge chips, which typically connect
-			// through one or two small overlaps, inherit a consistent level
-			// through the chain instead of being pinned by a single noisy edge.
-			// sqrt keeps one huge overlap from completely swamping several
-			// medium ones.
-			edges = append(edges, skyEdge{i: i, j: j, delta: delta, weight: math.Sqrt(float64(len(diffs))), cells: len(diffs)})
+		delta, err := estimateSkyFromValues(diffs, options)
+		if err != nil {
+			return
+		}
+		// Weight each edge by its overlap support so well-measured interior
+		// edges dominate the solve and edge chips, which typically connect
+		// through one or two small overlaps, inherit a consistent level
+		// through the chain instead of being pinned by a single noisy edge.
+		// sqrt keeps one huge overlap from completely swamping several
+		// medium ones.
+		found[k] = skyEdge{i: i, j: j, delta: delta, weight: math.Sqrt(float64(len(diffs))), cells: len(diffs)}
+		usable[k] = true
+	})
+	edges := make([]skyEdge, 0)
+	for k := range pairs {
+		if usable[k] {
+			edges = append(edges, found[k])
 		}
 	}
 	allComponents := activeSkyComponents(planned, edges)
@@ -975,21 +980,18 @@ func computeDifferenceSkyPlanesWithComponents(planned []plannedInput, maps []map
 
 	var edges []skyPlaneEdge
 	var connectivity []skyEdge
-	for i := 0; i < len(planned); i++ {
-		if planned[i].input.ReferenceOnly || len(maps[i]) == 0 {
+	pairs := skyOverlapPairs(planned, maps)
+	pairSamples := make([][]skyPlaneSample, len(pairs))
+	parallelFor(len(pairs), cpuWorkers(), func(k int) {
+		pairSamples[k] = positionedOverlapDiffs(maps[pairs[k][0]], maps[pairs[k][1]])
+	})
+	for k, pair := range pairs {
+		samples := pairSamples[k]
+		if len(samples) < skyMinOverlapCells {
 			continue
 		}
-		for j := i + 1; j < len(planned); j++ {
-			if planned[j].input.ReferenceOnly || len(maps[j]) == 0 {
-				continue
-			}
-			samples := positionedOverlapDiffs(maps[i], maps[j])
-			if len(samples) < skyMinOverlapCells {
-				continue
-			}
-			edges = append(edges, skyPlaneEdge{i: i, j: j, samples: samples, weight: math.Sqrt(float64(len(samples)))})
-			connectivity = append(connectivity, skyEdge{i: i, j: j})
-		}
+		edges = append(edges, skyPlaneEdge{i: pair[0], j: pair[1], samples: samples, weight: math.Sqrt(float64(len(samples)))})
+		connectivity = append(connectivity, skyEdge{i: pair[0], j: pair[1]})
 	}
 	allComponents := activeSkyComponents(planned, connectivity)
 	if len(edges) == 0 {
@@ -1380,6 +1382,53 @@ func overlapCellKey(x, y float64) int64 {
 	ix := int32(math.Floor(x / skyOverlapCellSize))
 	iy := int32(math.Floor(y / skyOverlapCellSize))
 	return (int64(ix) << 32) | int64(uint32(iy))
+}
+
+// overlapCellBounds is the rectangle of overlap cells a sample map touches.
+type overlapCellBounds struct {
+	minX, maxX, minY, maxY int32
+}
+
+func overlapMapBounds(m map[int64]float64) overlapCellBounds {
+	b := overlapCellBounds{minX: math.MaxInt32, maxX: math.MinInt32, minY: math.MaxInt32, maxY: math.MinInt32}
+	for key := range m {
+		ix, iy := int32(key>>32), int32(uint32(key))
+		b.minX, b.maxX = min(b.minX, ix), max(b.maxX, ix)
+		b.minY, b.maxY = min(b.minY, iy), max(b.maxY, iy)
+	}
+	return b
+}
+
+func (b overlapCellBounds) intersects(o overlapCellBounds) bool {
+	return b.minX <= o.maxX && o.minX <= b.maxX && b.minY <= o.maxY && o.minY <= b.maxY
+}
+
+// skyOverlapPairs lists, in (i, j) order with i < j, the pairs of data frames
+// whose overlap sample maps can share a cell. Two maps whose cell rectangles
+// do not intersect have no cell in common, so skipping them changes nothing;
+// for a mosaic of many pointings it removes most of the pair comparisons.
+func skyOverlapPairs(planned []plannedInput, maps []map[int64]float64) [][2]int {
+	bounds := make([]overlapCellBounds, len(planned))
+	active := make([]bool, len(planned))
+	for i := range planned {
+		if planned[i].input.ReferenceOnly || len(maps[i]) == 0 {
+			continue
+		}
+		active[i] = true
+		bounds[i] = overlapMapBounds(maps[i])
+	}
+	var pairs [][2]int
+	for i := range planned {
+		if !active[i] {
+			continue
+		}
+		for j := i + 1; j < len(planned); j++ {
+			if active[j] && bounds[i].intersects(bounds[j]) {
+				pairs = append(pairs, [2]int{i, j})
+			}
+		}
+	}
+	return pairs
 }
 
 func overlapCellCenter(key int64) (float64, float64) {

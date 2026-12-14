@@ -3,12 +3,13 @@ package ui
 import (
 	"testing"
 
+	"gofitsv3/internal/mosaic"
+
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	fynetest "fyne.io/fyne/v2/test"
 	"fyne.io/fyne/v2/widget"
-	"gofitsv3/internal/mosaic"
 )
 
 func TestMosaicControlsAccordionStartsOpenAndAllowsIndependentToggling(t *testing.T) {
@@ -191,7 +192,7 @@ func TestInputFramesPopupRowsAlignWithHeaderForLongValues(t *testing.T) {
 		app: app,
 		win: fynetest.NewWindow(nil),
 		state: &mosaicState{inputs: []mosaic.Input{{
-			Path:         "a-very-long-reference-frame-name-that-must-not-widen-the-popup-table.fits",
+			Path:         "a-very-long-reference-frame-name-that-must-be-shown-in-full.fits",
 			DateObs:      "2026-07-21T12:34:56.7890123456789",
 			ExposureTime: 123456789.1234,
 		}}},
@@ -227,8 +228,13 @@ func TestInputFramesPopupRowsAlignWithHeaderForLongValues(t *testing.T) {
 			t.Errorf("column %d width: header = %v, row = %v", column, header.Objects[column].Size().Width, row.Objects[column].Size().Width)
 		}
 	}
-	if got := row.Objects[2].Size().Width; got != 160 {
-		t.Errorf("popup row Name width = %v, want 160", got)
+	// The Name column grows to fit the full file name; the grid scrolls horizontally.
+	wantNameW := widget.NewLabel(mosaic.InputLabel(ws.state.inputs[0])).MinSize().Width
+	if got := row.Objects[2].Size().Width; got != wantNameW {
+		t.Errorf("popup row Name width = %v, want full-name width %v", got, wantNameW)
+	}
+	if wantNameW <= 160 {
+		t.Fatalf("test name too short to exercise widening: width %v", wantNameW)
 	}
 }
 

@@ -3,7 +3,10 @@ package processing
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"sort"
+	"sync"
+	"sync/atomic"
 
 	"gofitsv3/internal/debuglog"
 )
@@ -279,8 +282,11 @@ func BuildCRMasksFromModel(frames []FrameInfo, model []float32, outW, outH int, 
 		// Blot the model back to input frame pixel space.
 		// Use MapFunc when available (full WCS accuracy); fall back to the
 		// affine SourceToRef approximation otherwise.
+		// Rows are independent, so the blot, excess and seed loops each run on
+		// all CPUs; every row writes only its own pixels, so the result does
+		// not depend on the worker count.
 		blotted := make([]float32, npix)
-		for y := 0; y < f.Height; y++ {
+		parallelRows(0, f.Height, func(y int) {
 			for x := 0; x < f.Width; x++ {
 				var refX, refY float64
 				if f.MapFunc != nil {
@@ -302,31 +308,31 @@ func BuildCRMasksFromModel(frames []FrameInfo, model []float32, outW, outH int, 
 					blotted[y*f.Width+x] = float32(v)
 				}
 			}
-		}
+		})
 
 		// Excess (data - blotted model) for every comparable pixel; NaN marks
 		// pixels with no valid data or no model coverage. Computed over the full
 		// frame so the growth stages can also consider border pixels.
 		nan32 := float32(math.NaN())
 		excesses := make([]float32, npix)
-		for idx := range excesses {
-			excesses[idx] = nan32
-		}
-		for idx := 0; idx < npix; idx++ {
-			val := float64(f.Pixels[idx])
-			if math.IsNaN(val) || math.IsInf(val, 0) || val <= 0 {
-				continue
+		parallelRows(0, f.Height, func(y int) {
+			for idx := y * f.Width; idx < (y+1)*f.Width; idx++ {
+				excesses[idx] = nan32
+				val := float64(f.Pixels[idx])
+				if math.IsNaN(val) || math.IsInf(val, 0) || val <= 0 {
+					continue
+				}
+				bv := float64(blotted[idx])
+				if math.IsNaN(bv) || math.IsInf(bv, 0) {
+					continue
+				}
+				excesses[idx] = float32(val - bv)
 			}
-			bv := float64(blotted[idx])
-			if math.IsNaN(bv) || math.IsInf(bv, 0) {
-				continue
-			}
-			excesses[idx] = float32(val - bv)
-		}
+		})
 
 		// Seed pass: flag pixels whose excess clears the per-pixel noise floor
 		// plus a derivative-scaled allowance for steep model gradients.
-		for y := 1; y < f.Height-1; y++ {
+		parallelRows(1, f.Height-1, func(y int) {
 			for x := 1; x < f.Width-1; x++ {
 				idx := y*f.Width + x
 				excess := float64(excesses[idx])
@@ -349,7 +355,7 @@ func BuildCRMasksFromModel(frames []FrameInfo, model []float32, outW, outH int, 
 					mask[idx] = true
 				}
 			}
-		}
+		})
 
 		growCRMask(mask, excesses, f.Width, f.Height, noiseAt, opts.SeedSNR)
 
@@ -357,6 +363,38 @@ func BuildCRMasksFromModel(frames []FrameInfo, model []float32, outW, outH int, 
 	}
 
 	return masks
+}
+
+// parallelRows calls fn(y) for every row y in [y0, y1) on all CPUs. fn must
+// write only to row y. Rows are handed out in blocks to keep scheduling cheap.
+func parallelRows(y0, y1 int, fn func(y int)) {
+	rows := y1 - y0
+	workers := runtime.NumCPU()
+	const block = 16
+	if rows < 4*block || workers < 2 {
+		for y := y0; y < y1; y++ {
+			fn(y)
+		}
+		return
+	}
+	var next int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for {
+				lo := y0 + int(atomic.AddInt64(&next, block)) - block
+				if lo >= y1 {
+					return
+				}
+				for y := lo; y < min(lo+block, y1); y++ {
+					fn(y)
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 // growCRMask expands a seeded cosmic-ray mask in two complementary stages, both

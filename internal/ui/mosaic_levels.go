@@ -156,8 +156,18 @@ func (ws *mosaicWorkspace) resetMTFMidtone() {
 
 func (ws *mosaicWorkspace) resetPreview() {
 	ws.state.result = nil
+	// The star-map snapshot points at the same result; keeping it would hold
+	// the whole mosaic in memory after it left the screen.
+	ws.starMapBuildResult = nil
+	ws.starMapBuildEvidence = nil
 	ws.state.resultName = ""
 	ws.saveBtn.Disable()
+	if ws.savePNGBtn != nil {
+		ws.savePNGBtn.Disable()
+	}
+	if ws.sendToExamineBtn != nil {
+		ws.sendToExamineBtn.Disable()
+	}
 	ws.preview.Image = blankImg()
 	ws.preview.Refresh()
 	ws.statsLabel.SetText(mosaicEmptyStatsText())

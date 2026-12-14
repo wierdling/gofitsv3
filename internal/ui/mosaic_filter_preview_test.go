@@ -1,7 +1,11 @@
 package ui
 
 import (
+	"errors"
+	"fmt"
 	"image/color"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"fyne.io/fyne/v2"
@@ -115,6 +119,20 @@ func TestSnapshotCheckedPathsPreservesOrderAndExcludesUnchecked(t *testing.T) {
 	}
 }
 
+func TestCheckedFileNamesTextListsCheckedBaseNamesInOrder(t *testing.T) {
+	checks := []mosaicFilterBatchFileCheck{
+		{path: filepath.Join("data", "b_flc.fits"), checked: true},
+		{path: filepath.Join("data", "skip_flc.fits"), checked: false},
+		{path: filepath.Join("data", "a_flc.fits"), checked: true},
+	}
+	if got, want := checkedFileNamesText(checks), "b_flc.fits\na_flc.fits\n"; got != want {
+		t.Fatalf("checkedFileNamesText() = %q, want %q", got, want)
+	}
+	if got := checkedFileNamesText(nil); got != "" {
+		t.Fatalf("checkedFileNamesText(nil) = %q, want empty", got)
+	}
+}
+
 func TestFilterPreviewRefreshRequestsCoalescesBulkChanges(t *testing.T) {
 	if got := filterPreviewRefreshRequests(true, true, 8); got != 1 {
 		t.Fatalf("bulk refresh requests = %d, want 1", got)
@@ -152,5 +170,31 @@ func TestMosaicFilterPreviewShowsWCSWarning(t *testing.T) {
 	preview.show(groups, 0, 0)
 	if len(preview.root.Objects) != 1 {
 		t.Fatalf("warning view objects = %d, want one", len(preview.root.Objects))
+	}
+}
+
+func TestLoadFailureMessage(t *testing.T) {
+	paths := []string{filepath.Join("data", "ok_cal.asdf"), filepath.Join("data", "bad_cal.asdf")}
+	if got := loadFailureMessage(paths, []error{nil, nil}); got != "" {
+		t.Fatalf("no failures: got %q, want empty", got)
+	}
+	got := loadFailureMessage(paths, []error{nil, errors.New("unsupported GWCS")})
+	if want := "1 of 2 file(s) could not be loaded and were skipped:\n  bad_cal.asdf: unsupported GWCS"; got != want {
+		t.Fatalf("one failure:\ngot  %q\nwant %q", got, want)
+	}
+
+	// A wholesale failure lists only the first maxListedLoadFailures files.
+	many := make([]string, maxListedLoadFailures+3)
+	errs := make([]error, len(many))
+	for i := range many {
+		many[i] = fmt.Sprintf("f%02d.asdf", i)
+		errs[i] = errors.New("boom")
+	}
+	got = loadFailureMessage(many, errs)
+	if !strings.HasPrefix(got, fmt.Sprintf("%d of %d file(s)", len(many), len(many))) || !strings.HasSuffix(got, "\n  ...and 3 more") {
+		t.Fatalf("many failures: got %q", got)
+	}
+	if strings.Contains(got, many[maxListedLoadFailures]) {
+		t.Fatalf("many failures: listed %s past the cap", many[maxListedLoadFailures])
 	}
 }

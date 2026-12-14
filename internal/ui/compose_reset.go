@@ -143,42 +143,64 @@ func (ws *composeWorkspace) resetData() {
 		}()
 		return
 	}
-	loaded := false
-	errors := make([]string, 0, 3)
-
-	savedStates := ws.captureViewportStates()
-
-	ws.withSuspendedRefresh(func() {
-		for i := 0; i < 3; i++ {
-			if ws.imgs[i] == nil {
-				continue
-			}
-			loaded = true
-			state := channelStateFromImage(ws.imgs[i])
-			reloaded, err := loadImageFromPath(ws.imgs[i].Path)
-			if err != nil {
-				errors = append(errors, fmt.Sprintf("Channel %d: %v", i+1, err))
-				continue
-			}
-			ws.imgs[i] = reloaded
-			clearComposeOrigPixels(&ws.origPixels, i)
-			restoreComposeChannelRotation(reloaded, state.Rotation90)
-			applyChannelState(i, state, ws.imgs, ws.viewports, ws.controlSets)
+	// Reload in the background: reading and decoding three mosaics takes
+	// seconds and must not freeze the window.
+	type resetSlot struct {
+		idx   int
+		path  string
+		state models.ChannelState
+	}
+	var slots []resetSlot
+	for i := 0; i < 3; i++ {
+		if ws.imgs[i] != nil {
+			slots = append(slots, resetSlot{idx: i, path: ws.imgs[i].Path, state: channelStateFromImage(ws.imgs[i])})
 		}
-	})
-
-	if !loaded {
+	}
+	if len(slots) == 0 {
 		dialog.ShowInformation("Reset", "No loaded channels to reset.", ws.win)
 		return
 	}
-
-	ws.refresh()
-	ws.restoreViewportStates(savedStates)
-	if len(errors) > 0 {
-		dialog.ShowError(fmt.Errorf("%s", strings.Join(errors, "\n")), ws.win)
-		return
-	}
-	dialog.ShowInformation("Reset Complete", "Channels restored from disk.", ws.win)
+	savedStates := ws.captureViewportStates()
+	job := startUIJob(&ws.modalJobs, "Reset Data", "Reloading channels from disk…", ws.win)
+	go func() {
+		// One file at a time, so only one decode buffer is alive.
+		reloaded := make([]*models.LoadedImage, len(slots))
+		loadErrs := make([]error, len(slots))
+		for k, slot := range slots {
+			if job.ctx.Err() != nil {
+				break
+			}
+			reloaded[k], loadErrs[k] = loadImageFromPath(slot.path)
+			if loadErrs[k] == nil {
+				restoreComposeChannelRotation(reloaded[k], slot.state.Rotation90)
+			}
+		}
+		job.finish(func() {
+			errors := make([]string, 0, 3)
+			ws.withSuspendedRefresh(func() {
+				for k, slot := range slots {
+					if loadErrs[k] != nil {
+						errors = append(errors, fmt.Sprintf("Channel %d: %v", slot.idx+1, loadErrs[k]))
+						continue
+					}
+					// Skip a slot that was cleared or replaced meanwhile.
+					if reloaded[k] == nil || ws.imgs[slot.idx] == nil || ws.imgs[slot.idx].Path != slot.path {
+						continue
+					}
+					ws.imgs[slot.idx] = reloaded[k]
+					clearComposeOrigPixels(&ws.origPixels, slot.idx)
+					applyChannelState(slot.idx, slot.state, ws.imgs, ws.viewports, ws.controlSets)
+				}
+			})
+			ws.refresh()
+			ws.restoreViewportStates(savedStates)
+			if len(errors) > 0 {
+				dialog.ShowError(fmt.Errorf("%s", strings.Join(errors, "\n")), ws.win)
+				return
+			}
+			dialog.ShowInformation("Reset Complete", "Channels restored from disk.", ws.win)
+		}, nil)
+	}()
 }
 
 func (ws *composeWorkspace) clearChannels() {
@@ -210,6 +232,7 @@ func (ws *composeWorkspace) clearChannels() {
 			ws.blinkChannels = remapComposeBlinkSelection(ws.blinkChannels, oldSources, ws.composeBlinkSources())
 		}
 		ws.viewports[3].image.Image = blankImg()
+		ws.clearRenderCaches()
 		ws.refresh()
 		ws.updateMenus()
 		go func() {
@@ -258,6 +281,7 @@ func (ws *composeWorkspace) resetCompose() {
 			ws.viewports[i].image.Image = blankImg()
 		}
 		ws.buildCompositeCheck.SetChecked(false)
+		ws.clearRenderCaches()
 		ws.refresh()
 		ws.updateMenus()
 		go func() {

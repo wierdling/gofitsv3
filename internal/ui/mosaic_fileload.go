@@ -48,6 +48,49 @@ func snapshotCheckedPaths(checks []mosaicFilterBatchFileCheck) []mosaicFilterBat
 	return paths
 }
 
+// checkedFileNamesText returns the base names of the checked filter-batch files,
+// one per line in dialog order, so a large selection can be compared against an
+// expected file list outside the app.
+func checkedFileNamesText(checks []mosaicFilterBatchFileCheck) string {
+	var b strings.Builder
+	for _, check := range checks {
+		if check.checked {
+			b.WriteString(filepath.Base(check.path))
+			b.WriteByte('\n')
+		}
+	}
+	return b.String()
+}
+
+// maxListedLoadFailures caps how many failed files the load summary names, so a
+// large batch that fails wholesale still fits in a dialog.
+const maxListedLoadFailures = 10
+
+// loadFailureMessage summarizes files that could not be read at all during a
+// Mosaic load. errs is parallel to paths; nil entries loaded. It returns "" when
+// nothing failed.
+func loadFailureMessage(paths []string, errs []error) string {
+	var lines []string
+	failed := 0
+	for i, err := range errs {
+		if err == nil {
+			continue
+		}
+		failed++
+		if len(lines) < maxListedLoadFailures {
+			lines = append(lines, fmt.Sprintf("  %s: %v", filepath.Base(paths[i]), err))
+		}
+	}
+	if failed == 0 {
+		return ""
+	}
+	msg := fmt.Sprintf("%d of %d file(s) could not be loaded and were skipped:\n%s", failed, len(paths), strings.Join(lines, "\n"))
+	if failed > len(lines) {
+		msg += fmt.Sprintf("\n  ...and %d more", failed-len(lines))
+	}
+	return msg
+}
+
 func filterPreviewRefreshRequests(previewOpen, bulkUpdate bool, changed int) int {
 	if !previewOpen || changed <= 0 {
 		return 0
@@ -196,45 +239,7 @@ func (ws *mosaicWorkspace) rebuildOffsetControls() {
 
 		flashBtn := widget.NewButton("Flash", func(index int) func() {
 			return func() {
-				if ws.state.result == nil || ws.activePicker != nil || ws.activeMeasure != nil {
-					return
-				}
-				inputPath := mosaic.InputKey(ws.state.inputs[index])
-				var fps [][4][2]float64
-				for fi, fp := range ws.state.result.InputFootprints {
-					if fi < len(ws.state.result.InputFootprintPaths) && ws.state.result.InputFootprintPaths[fi] == inputPath {
-						fps = append(fps, fp)
-					}
-				}
-				if len(fps) == 0 {
-					return
-				}
-				black, white, bg, peak, scaledPeak := ws.parseLevelEntries()
-				go func() {
-					baseImg := buildMosaicPreviewImageWithLevels(ws.state.result, black, white, bg, peak, scaledPeak, ws.stretchMode, ws.mtfMidtone)
-					flashImg := buildMosaicPreviewImageWithLevels(ws.state.result, black, white, bg, peak, scaledPeak, ws.stretchMode, ws.mtfMidtone)
-					salmon := color.RGBA{R: 250, G: 128, B: 114, A: 255}
-					pairs := [4][2]int{{0, 1}, {1, 3}, {3, 2}, {2, 0}}
-					for _, fp := range fps {
-						for _, p := range pairs {
-							drawThickLine(flashImg, fp[p[0]], fp[p[1]], 5, salmon)
-						}
-					}
-					for i := 0; i < 3; i++ {
-						fyne.DoAndWait(func() {
-							ws.preview.Image = flashImg
-							ws.preview.Refresh()
-						})
-						time.Sleep(500 * time.Millisecond)
-						fyne.DoAndWait(func() {
-							ws.preview.Image = baseImg
-							ws.preview.Refresh()
-						})
-						if i < 2 {
-							time.Sleep(500 * time.Millisecond)
-						}
-					}
-				}()
+				ws.flashInputFootprint(index)
 			}
 		}(idx))
 
@@ -316,8 +321,16 @@ func (ws *mosaicWorkspace) openInputFramesPopup() {
 
 	desc := widget.NewLabel("Select records by exposure or date. Changes update the Input Frames tab immediately.")
 
+	// Size the Name column to the widest file name so names are never truncated;
+	// the grid scrolls horizontally when it is wider than the window.
+	var nameColW float32 = 160
+	for _, input := range ws.state.inputs {
+		if w := widget.NewLabel(mosaic.InputLabel(input)).MinSize().Width; w > nameColW {
+			nameColW = w
+		}
+	}
 	nameCell := func(obj fyne.CanvasObject) fyne.CanvasObject {
-		return container.New(&mosaicFixedWidthLayout{160}, obj)
+		return container.New(&mosaicFixedWidthLayout{nameColW}, obj)
 	}
 	hdrLabel := func(text string) fyne.CanvasObject {
 		return widget.NewLabelWithStyle(text, fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
@@ -432,45 +445,7 @@ func (ws *mosaicWorkspace) openInputFramesPopup() {
 
 		flashBtn := widget.NewButton("Flash", func(index int) func() {
 			return func() {
-				if ws.state.result == nil || ws.activePicker != nil || ws.activeMeasure != nil {
-					return
-				}
-				inputPath := mosaic.InputKey(ws.state.inputs[index])
-				var fps [][4][2]float64
-				for fi, fp := range ws.state.result.InputFootprints {
-					if fi < len(ws.state.result.InputFootprintPaths) && ws.state.result.InputFootprintPaths[fi] == inputPath {
-						fps = append(fps, fp)
-					}
-				}
-				if len(fps) == 0 {
-					return
-				}
-				black, white, bg, peak, scaledPeak := ws.parseLevelEntries()
-				go func() {
-					baseImg := buildMosaicPreviewImageWithLevels(ws.state.result, black, white, bg, peak, scaledPeak, ws.stretchMode, ws.mtfMidtone)
-					flashImg := buildMosaicPreviewImageWithLevels(ws.state.result, black, white, bg, peak, scaledPeak, ws.stretchMode, ws.mtfMidtone)
-					salmon := color.RGBA{R: 250, G: 128, B: 114, A: 255}
-					pairs := [4][2]int{{0, 1}, {1, 3}, {3, 2}, {2, 0}}
-					for _, fp := range fps {
-						for _, p := range pairs {
-							drawThickLine(flashImg, fp[p[0]], fp[p[1]], 5, salmon)
-						}
-					}
-					for i := 0; i < 3; i++ {
-						fyne.DoAndWait(func() {
-							ws.preview.Image = flashImg
-							ws.preview.Refresh()
-						})
-						time.Sleep(500 * time.Millisecond)
-						fyne.DoAndWait(func() {
-							ws.preview.Image = baseImg
-							ws.preview.Refresh()
-						})
-						if i < 2 {
-							time.Sleep(500 * time.Millisecond)
-						}
-					}
-				}()
+				ws.flashInputFootprint(index)
 			}
 		}(idx))
 
@@ -522,7 +497,6 @@ func (ws *mosaicWorkspace) openInputFramesPopup() {
 		}
 
 		nameLabel := widget.NewLabel(name)
-		nameLabel.Truncation = fyne.TextTruncateEllipsis
 		row := container.NewHBox(
 			upBtn, downBtn,
 			nameCell(nameLabel),
@@ -536,9 +510,9 @@ func (ws *mosaicWorkspace) openInputFramesPopup() {
 		rows.Add(row)
 	}
 	scroll := container.NewVScroll(rows)
-	scroll.SetMinSize(fyne.NewSize(900, 360))
-	table := container.NewBorder(header, nil, nil, nil, scroll)
-	content := container.NewVBox(desc, widget.NewSeparator(), table)
+	scroll.SetMinSize(fyne.NewSize(0, 360))
+	table := container.NewHScroll(container.NewBorder(header, nil, nil, nil, scroll))
+	content := container.NewBorder(container.NewVBox(desc, widget.NewSeparator()), nil, nil, nil, table)
 
 	var inputWindow fyne.Window
 	closeBtn := widget.NewButton("Close", func() {
@@ -552,7 +526,11 @@ func (ws *mosaicWorkspace) openInputFramesPopup() {
 		ws.inputFramesWindow = nil
 		ws.rebuildOffsetControls()
 	})
-	inputWindow.Resize(fyne.NewSize(960, 520))
+	winW := float32(960)
+	if sw, ok := screenWidth(ws.win); ok {
+		winW = sw * 0.95
+	}
+	inputWindow.Resize(fyne.NewSize(winW, 520))
 	inputWindow.CenterOnScreen()
 	inputWindow.Show()
 }
@@ -800,7 +778,14 @@ func (ws *mosaicWorkspace) loadPaths(paths []string, title string) {
 			mosaic.SortInputsByWCSDistance(newInputs, newStatuses)
 		}
 
-		messages := make([]string, 0, len(offsetMessages)+3)
+		messages := make([]string, 0, len(offsetMessages)+4)
+		loadErrs := make([]error, len(results))
+		for i := range results {
+			loadErrs[i] = results[i].err
+		}
+		if msg := loadFailureMessage(paths, loadErrs); msg != "" {
+			messages = append(messages, msg)
+		}
 		if warnings > 0 {
 			messages = append(messages, "Some loaded files are not standard _flc/_flt/_cal inputs. They were kept, but this workflow is tuned for calibrated science exposures.")
 		}

@@ -75,3 +75,27 @@ func TestComposeLRGBSyntheticLuminanceUsesUnblurredRGB(t *testing.T) {
 		t.Fatalf("synthetic luminance changed with smoothing: noSmooth=%v smooth=%v", noSmooth, smooth)
 	}
 }
+
+// A luminance equal to the image's own luma must leave the bytes unchanged;
+// this guards the float-to-byte quantisation (clamp, then scale to 255).
+func TestApplyLRGBToRGBAKeepsByteScale(t *testing.T) {
+	buf := []byte{200, 100, 50, 255, 10, 20, 30, 255}
+	got := ApplyLRGBToRGBA(buf, 2, 1, LRGBConfig{LuminanceWeight: 1})
+	for i := range buf {
+		if d := int(got[i]) - int(buf[i]); d < -1 || d > 1 {
+			t.Fatalf("byte %d = %d, want %d within 1 level (got %v)", i, got[i], buf[i], got)
+		}
+	}
+}
+
+func TestApplyDedicatedLToRGBAScalesToBytes(t *testing.T) {
+	buf := []byte{100, 100, 100, 255}
+	// Grey 100/255 has luma 100/255; doubling the luminance doubles each byte.
+	got, err := ApplyDedicatedLToRGBA(buf, []float32{200.0 / 255}, 1, 1, 1, 1, LRGBConfig{LuminanceWeight: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got[0] != 200 || got[1] != 200 || got[2] != 200 || got[3] != 255 {
+		t.Fatalf("pixel = %v, want [200 200 200 255]", got)
+	}
+}

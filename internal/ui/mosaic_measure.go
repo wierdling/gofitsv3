@@ -47,6 +47,11 @@ func measureAutoSelection(pathsA, pathsB map[string]bool, ranks map[string]int) 
 
 func (ws *mosaicWorkspace) exitMeasureMode() {
 	ws.activeMeasure = nil
+	// The centroid callback captures the measure preview image; drop it so
+	// that image is not held until the next measure session.
+	if ws.measureCentroidCheck != nil {
+		ws.measureCentroidCheck.OnChanged = nil
+	}
 	ws.previewSwap.Objects = []fyne.CanvasObject{ws.previewScroll}
 	ws.previewSwap.Refresh()
 

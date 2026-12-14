@@ -95,3 +95,21 @@ func TestResolveFilterBandpassUnknownAndMalformed(t *testing.T) {
 		t.Fatalf("unknown instrument with IR detector = %#v, want unresolved", got)
 	}
 }
+
+func TestResolveFilterBandpassRomanWFI(t *testing.T) {
+	roman := bandHeader(map[string]string{"FILTER": "'F146'", "TELESCOP": "'ROMAN'", "INSTRUME": "'WFI'"})
+	got := ResolveFilterBandpass(roman, Header{})
+	if got.Name != "F146" || got.WavelengthNm != 1464 || got.Class != FilterBandWide || got.UnresolvedReason != "" {
+		t.Fatalf("Roman F146 = %#v, want 1464 nm wide", got)
+	}
+	// Instrument alone identifies Roman (mosaic outputs may lack TELESCOP).
+	got = ResolveFilterBandpass(bandHeader(map[string]string{"FILTER": "'F062'", "INSTRUME": "'WFI'"}), Header{})
+	if got.WavelengthNm != 620 {
+		t.Fatalf("Roman F062 = %#v, want 620 nm", got)
+	}
+	// A suffix-less name from another mission is not guessed as Roman.
+	got = ResolveFilterBandpass(bandHeader(map[string]string{"FILTER": "'F146'", "TELESCOP": "'HST'"}), Header{})
+	if got.WavelengthNm != 0 || got.UnresolvedReason == "" {
+		t.Fatalf("non-Roman F146 = %#v, want unresolved", got)
+	}
+}

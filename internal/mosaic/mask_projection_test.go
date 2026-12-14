@@ -256,8 +256,9 @@ func TestProjectedMIRIArtifactMaskExportsAndExcludesBuildPixels(t *testing.T) {
 	}
 
 	result, err := Build([]Input{input}, Options{
-		Scale:    1,
-		CRMethod: CRMethodNone,
+		KeepWeights: true,
+		Scale:       1,
+		CRMethod:    CRMethodNone,
 		Skysub: SkysubOptions{
 			MIRIArtifactMask:    true,
 			MIRIArtifactMaskDir: dir,

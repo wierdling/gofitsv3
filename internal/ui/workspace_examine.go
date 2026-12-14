@@ -12,8 +12,6 @@ import (
 	"fyne.io/fyne/v2/storage"
 	"fyne.io/fyne/v2/widget"
 
-	ttwidget "github.com/dweymouth/fyne-tooltip/widget"
-
 	"gofitsv3/internal/astroio"
 	"gofitsv3/internal/fitsio"
 	"gofitsv3/internal/histogram"
@@ -100,7 +98,7 @@ func newExamineWorkspace(app fyne.App, win fyne.Window) fyne.CanvasObject {
 	}
 	vp := newViewport()
 	vp.actionRow.Objects = []fyne.CanvasObject{layout.NewSpacer(), vp.StatsLabel, hpad(6)}
-	reloadBtn := ttwidget.NewButton("Reload Current Image", func() {})
+	reloadBtn := newToolTipButton("Reload Current Image", func() {})
 	reloadBtn.SetToolTip("Reload the current image from disk, keeping the current stretch settings")
 	reloadBtn.Disable()
 	var chipSelect *SafeSelect
@@ -319,7 +317,7 @@ func newExamineWorkspace(app fyne.App, win fyne.Window) fyne.CanvasObject {
 		updateMeasurement()
 	}
 
-	applyBtn := ttwidget.NewButton("Apply values", func() {
+	applyBtn := newToolTipButton("Apply values", func() {
 		if state.img == nil {
 			return
 		}
@@ -333,7 +331,7 @@ func newExamineWorkspace(app fyne.App, win fyne.Window) fyne.CanvasObject {
 	})
 	applyBtn.SetToolTip("Apply the Background/Peak and Black/White values to the stretch")
 
-	autoBtn := ttwidget.NewButton("Auto scaling", func() {
+	autoBtn := newToolTipButton("Auto scaling", func() {
 		if state.img == nil {
 			return
 		}
@@ -347,7 +345,7 @@ func newExamineWorkspace(app fyne.App, win fyne.Window) fyne.CanvasObject {
 	})
 	autoBtn.SetToolTip("Compute Background, Peak and Black/White levels automatically (Liberator style)")
 
-	autoMTFBtn := ttwidget.NewButton("Auto MTF", func() {
+	autoMTFBtn := newToolTipButton("Auto MTF", func() {
 		if state.img == nil {
 			return
 		}
@@ -359,7 +357,7 @@ func newExamineWorkspace(app fyne.App, win fyne.Window) fyne.CanvasObject {
 
 	magicPreset := widget.NewSelect([]string{"Balanced", "Nebula", "Galaxy"}, nil)
 	magicPreset.SetSelected("Balanced")
-	magicBtn := ttwidget.NewButton("Magic", func() {
+	magicBtn := newToolTipButton("Magic", func() {
 		if state.img == nil {
 			return
 		}
@@ -515,7 +513,7 @@ func newExamineWorkspace(app fyne.App, win fyne.Window) fyne.CanvasObject {
 	// Send to Compose channel
 	channelSelect := NewSafeSelect([]string{"Channel 1", "Channel 2", "Channel 3"}, nil)
 	channelSelect.SetSelectedIndex(0)
-	sendToChannelBtn := ttwidget.NewButton("Send to Channel", func() {
+	sendToChannelBtn := newToolTipButton("Send to Channel", func() {
 		if globalSendToChannel == nil || state.img == nil {
 			return
 		}
@@ -535,9 +533,9 @@ func newExamineWorkspace(app fyne.App, win fyne.Window) fyne.CanvasObject {
 	})
 	sendToChannelBtn.SetToolTip("Send this image (with current values) to the selected Compose channel")
 
-	loadFitsBtn := ttwidget.NewButton("Load image", loadFits)
+	loadFitsBtn := newToolTipButton("Load image", loadFits)
 	loadFitsBtn.SetToolTip("Open a FITS or JWST ASDF file from disk")
-	clearMeasureBtn := ttwidget.NewButton("Clear Measurement", clearMeasurement)
+	clearMeasureBtn := newToolTipButton("Clear Measurement", clearMeasurement)
 	clearMeasureBtn.SetToolTip("Clear the current ruler measurement")
 
 	mtfMidtoneRow = widget.NewForm(widget.NewFormItem("MTF midtone", mtfMidtoneEntry))

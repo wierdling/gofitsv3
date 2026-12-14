@@ -58,6 +58,7 @@ func TestBuildRealMIRIAsdfPairUsesNativeGWCS(t *testing.T) {
 	}
 
 	result, err := Build(inputs, Options{
+		KeepWeights:        true,
 		Scale:              1,
 		PixFrac:            0.8,
 		WeightingMode:      WeightERR,
@@ -126,7 +127,7 @@ func TestBuildRealNIRCamAsdfShortAndLongPairsUsesNativeGWCS(t *testing.T) {
 			}
 			inputs = append(inputs, loaded[0])
 		}
-		result, err := Build(inputs, Options{Scale: 1, PixFrac: 0.8, WeightingMode: WeightERR, CRMethod: CRMethodNone})
+		result, err := Build(inputs, Options{KeepWeights: true, Scale: 1, PixFrac: 0.8, WeightingMode: WeightERR, CRMethod: CRMethodNone})
 		if err != nil {
 			t.Fatalf("Build NIRCam pair %s: %v", filepath.Base(pair[0]), err)
 		}

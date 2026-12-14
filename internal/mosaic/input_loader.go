@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 
 	"gofitsv3/internal/astroio"
 	"gofitsv3/internal/badpix"
@@ -212,7 +214,7 @@ func scienceHDUs(file *fitsio.File, primary fitsio.Header) []fitsio.HDU {
 // multi-chip exposures.
 func loadChipFromDisk(in Input, needAux bool) (sci, errPix, whtPix []float32, w, h int, err error) {
 	if isASDFPath(in.Path) {
-		sci, errPix, _, err = loadASDFPlanes(in.Path, needAux)
+		sci, errPix, _, err = loadASDFPlanesFill(in.Path, true, needAux, in.FillSaturated)
 		if err != nil {
 			return nil, nil, nil, 0, 0, err
 		}
@@ -316,17 +318,23 @@ func loadASDFInputs(path string, pixels bool) ([]Input, error) {
 	if data.Width <= 0 || data.Height <= 0 {
 		return nil, fmt.Errorf("ASDF %s has no supported 2-D data plane", path)
 	}
-	if meta.NativeGWCS == nil || (meta.Cards["GWCSMODEL"] != "MIRI_NATIVE_GWCS" && meta.Cards["GWCSMODEL"] != "NIRCAM_NATIVE_GWCS") {
+	if meta.NativeGWCS == nil || (meta.Cards["GWCSMODEL"] != "MIRI_NATIVE_GWCS" && meta.Cards["GWCSMODEL"] != "NIRCAM_NATIVE_GWCS" && meta.Cards["GWCSMODEL"] != "ROMAN_NATIVE_GWCS") {
 		return nil, fmt.Errorf("ASDF %s is Examine-only for Mosaic: embedded GWCS is not a registered native imaging pipeline", path)
 	}
 	header, err := asdfMosaicHeader(meta.Cards)
 	if err != nil {
 		return nil, fmt.Errorf("ASDF %s is Examine-only for Mosaic: %w", path, err)
 	}
+	if _, ok := asdfFluxScale(meta.Cards); ok {
+		// Pixels are converted on load (loadASDFPlanes), so every Roman
+		// detector arrives on one physical scale.
+		// Quoted: an unquoted "/" starts a FITS card comment.
+		header.Cards["BUNIT"] = "'MJy/sr'"
+	}
 	in := Input{Path: path, PrimaryHeader: header, NativeGWCS: meta.NativeGWCS, NativeGWCSProfile: meta.NativeGWCSProfile, HDU: fitsio.HDU{Header: header, ExtName: "SCI", Data: fitsio.ImageData{Width: data.Width, Height: data.Height}},
 		ExposureTime: loadExposureTime(header), DateObs: loadDateObs(header), BUnit: loadBUnit(header)}
 	if pixels {
-		in.HDU.Data.Pixels, in.ERRPixels, in.DQExcluded, err = loadASDFPlanes(path, true)
+		in.HDU.Data.Pixels, in.ERRPixels, in.DQExcluded, err = loadASDFPlanes(path, true, true)
 		if err != nil {
 			return nil, err
 		}
@@ -348,11 +356,11 @@ func asdfMosaicHeader(cards map[string]string) (fitsio.Header, error) {
 		h.Cards[key] = value
 	}
 	for key, value := range cards {
-		if key == "GWCSMODEL" || strings.HasPrefix(key, "A_") || strings.HasPrefix(key, "B_") || strings.HasPrefix(key, "AP_") || strings.HasPrefix(key, "BP_") || key == "CD1_1" || key == "CD1_2" || key == "CD2_1" || key == "CD2_2" || key == "CDELT1" || key == "CDELT2" || key == "CTYPE1" || key == "CTYPE2" || key == "FILTER" || key == "INSTRUME" || key == "DETECTOR" || key == "EXPTIME" || key == "DATE-OBS" || key == "BUNIT" {
+		if key == "GWCSMODEL" || key == "TELESCOP" || strings.HasPrefix(key, "A_") || strings.HasPrefix(key, "B_") || strings.HasPrefix(key, "AP_") || strings.HasPrefix(key, "BP_") || key == "CD1_1" || key == "CD1_2" || key == "CD2_1" || key == "CD2_2" || key == "CDELT1" || key == "CDELT2" || key == "CTYPE1" || key == "CTYPE2" || key == "FILTER" || key == "INSTRUME" || key == "DETECTOR" || key == "EXPTIME" || key == "DATE-OBS" || key == "BUNIT" {
 			h.Cards[key] = value
 		}
 	}
-	for _, key := range []string{"PC1_1", "PC1_2", "PC2_1", "PC2_2", "CTYPE1", "CTYPE2", "FILTER", "INSTRUME", "DETECTOR", "EXPTIME", "DATE-OBS", "BUNIT"} {
+	for _, key := range []string{"PC1_1", "PC1_2", "PC2_1", "PC2_2", "CTYPE1", "CTYPE2", "FILTER", "INSTRUME", "DETECTOR", "EXPTIME", "DATE-OBS", "BUNIT", "RA_V1", "DEC_V1"} {
 		if value := cards[key]; value != "" {
 			h.Cards[key] = value
 		}
@@ -411,59 +419,227 @@ func asdfMosaicHeader(cards map[string]string) (fitsio.Header, error) {
 	return h, nil
 }
 
-func loadASDFPlanes(path string, needAux bool) (sci, errPix []float32, excluded []bool, err error) {
-	src, err := astroio.Open(context.Background(), path)
-	if err != nil {
-		return nil, nil, nil, err
+// asdfFluxScale returns the factor that converts ASDF science and error
+// pixels to MJy/sr. Roman WFI data are DN/s with a per-detector PHOTMJSR
+// (meta.photometry.conversion_megajanskys); converting at load removes the
+// detector-to-detector gain steps before alignment and drizzle. JWST _cal data
+// are already MJy/sr and are not scaled.
+func asdfFluxScale(cards map[string]string) (float32, bool) {
+	if !strings.EqualFold(fitsio.HeaderString(fitsio.Header{Cards: cards}, "BUNIT"), "DN/s") {
+		return 1, false
 	}
-	read := func(id astroio.PlaneID) (astroio.Plane, error) {
-		options := astroio.ReadOptions{}
-		if id == "asdf:dq" {
-			options.ExactIntegerDQ = true
+	v, err := strconv.ParseFloat(strings.TrimSpace(cards["PHOTMJSR"]), 64)
+	if err != nil || !(v > 0) || math.IsInf(v, 0) {
+		return 1, false
+	}
+	return float32(v), true
+}
+
+// asdfDQExcluded marks pixels flagged DO_NOT_USE (1) or NON_SCIENCE (512).
+// JWST and Roman share these bit values.
+const asdfDQExcluded = uint32(1) | uint32(512)
+
+// asdfDQSaturated (2) and asdfDQNonScience (512) are the JWST/Roman SATURATED
+// and NON_SCIENCE bits. A pixel saturated in every read is flagged
+// SATURATED|DO_NOT_USE and has no usable slope.
+const (
+	asdfDQSaturated  = uint32(2)
+	asdfDQNonScience = uint32(512)
+)
+
+// rowWriterFunc adapts a function to astroio.RowWriter.
+type rowWriterFunc func(context.Context, astroio.Row) error
+
+func (f rowWriterFunc) WriteRow(ctx context.Context, row astroio.Row) error { return f(ctx, row) }
+
+// loadASDFPlanes reads the requested planes of an ASDF input. DQ is streamed
+// row by row straight into the exclusion mask (no float or uint32 DQ plane is
+// held), excluded science pixels become NaN, and Roman DN/s planes are scaled
+// to MJy/sr in place. Peak memory is the science plane, the ERR plane when
+// needAux is set, and a one-byte-per-pixel mask.
+func loadASDFPlanes(path string, needSci, needAux bool) (sci, errPix []float32, excluded []bool, err error) {
+	return loadASDFPlanesFill(path, needSci, needAux, false)
+}
+
+// fillSaturatedCores gives each 8-connected group of saturated pixels the
+// value, and the ERR, of the brightest usable pixel touching the group, and
+// clears its exclusion flags. A usable pixel is not excluded and has a finite
+// value and, when errPix is present, a finite positive ERR. A group with no
+// usable neighbour stays excluded. saturated is consumed.
+//
+// The frame maximum is not used: on real WFI data it is a bad edge pixel far
+// brighter than any star, and isolated flagged hot pixels would become stars.
+func fillSaturatedCores(sci, errPix []float32, excluded, saturated []bool, width, height int) {
+	var stack, group []int
+	for start := range saturated {
+		if !saturated[start] {
+			continue
 		}
-		plane, e := src.ReadPlane(context.Background(), id, options)
-		if e != nil {
-			return astroio.Plane{}, e
-		}
-		return plane, nil
-	}
-	var sciPlane astroio.Plane
-	sciPlane, err = read("asdf:data")
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	sci = sciPlane.Data
-	var errPlane astroio.Plane
-	if needAux {
-		// Only the JWST ERR plane is sigma. VAR_* planes are intentionally not
-		// substituted: their variance semantics differ from drizzle's ERR input.
-		errPlane, err = read("asdf:err")
-		errPix = errPlane.Data
-		if err != nil && !strings.Contains(err.Error(), `array "err" is unavailable`) {
-			return nil, nil, nil, err
-		}
-	}
-	if needAux && err == nil && len(errPix) != len(sci) {
-		return nil, nil, nil, fmt.Errorf("ASDF ERR dimensions do not match data")
-	}
-	// ERR shape is checked explicitly as well as by element count.
-	if needAux && err == nil && (errPlane.Width != sciPlane.Width || errPlane.Height != sciPlane.Height) {
-		return nil, nil, nil, fmt.Errorf("ASDF ERR dimensions do not match data")
-	}
-	dq, dqErr := src.ReadPlane(context.Background(), "asdf:dq", astroio.ReadOptions{ExactIntegerDQ: true})
-	if dqErr == nil {
-		if dq.Width != sciPlane.Width || dq.Height != sciPlane.Height || len(dq.ExactDQ) != len(sci) {
-			return nil, nil, nil, fmt.Errorf("ASDF DQ dimensions do not match data")
-		}
-		excluded = make([]bool, len(sci))
-		for i, bits := range dq.ExactDQ {
-			excluded[i] = bits&(uint32(1)|uint32(512)) != 0
-			if excluded[i] {
-				sci[i] = float32(math.NaN())
+		saturated[start] = false
+		stack, group = append(stack[:0], start), group[:0]
+		best := -1
+		for len(stack) > 0 {
+			i := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			group = append(group, i)
+			x, y := i%width, i/width
+			for dy := -1; dy <= 1; dy++ {
+				for dx := -1; dx <= 1; dx++ {
+					nx, ny := x+dx, y+dy
+					if nx < 0 || ny < 0 || nx >= width || ny >= height {
+						continue
+					}
+					j := ny*width + nx
+					if saturated[j] {
+						saturated[j] = false
+						stack = append(stack, j)
+						continue
+					}
+					if excluded[j] || !isFinite32(sci[j]) {
+						continue
+					}
+					if errPix != nil && !(errPix[j] > 0 && isFinite32(errPix[j])) {
+						continue
+					}
+					if best < 0 || sci[j] > sci[best] {
+						best = j
+					}
+				}
 			}
 		}
-	} else if !strings.Contains(dqErr.Error(), `array "dq" is unavailable`) {
-		return nil, nil, nil, dqErr
+		if best < 0 {
+			continue
+		}
+		for _, i := range group {
+			sci[i] = sci[best]
+			if errPix != nil {
+				errPix[i] = errPix[best]
+			}
+			excluded[i] = false
+		}
+	}
+}
+
+// loadASDFPlanesFill is loadASDFPlanes with optional saturated-core filling.
+// With fillSaturated set, science pixels flagged SATURATED|DO_NOT_USE (and not
+// NON_SCIENCE) are filled by fillSaturatedCores instead of excluded, so a
+// saturated star core is drizzled as a flat top instead of a hole.
+func loadASDFPlanesFill(path string, needSci, needAux, fillSaturated bool) (sci, errPix []float32, excluded []bool, err error) {
+	ctx := context.Background()
+	src, meta, err := openASDFForPixels(ctx, path)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	scale, scaled := asdfFluxScale(meta.Cards)
+	var dataInfo astroio.PlaneInfo
+	hasDQ, hasErr := false, false
+	for _, plane := range meta.Planes {
+		switch plane.ID {
+		case "asdf:data":
+			dataInfo = plane
+		case "asdf:dq":
+			hasDQ = true
+		case "asdf:err":
+			hasErr = true
+		}
+	}
+	if dataInfo.Width <= 0 || dataInfo.Height <= 0 {
+		return nil, nil, nil, fmt.Errorf("ASDF %s has no supported 2-D data plane", path)
+	}
+	width, height := dataInfo.Width, dataInfo.Height
+
+	// The DQ, science and ERR blocks are independent, so they are decoded at
+	// the same time; the exclusion mask and flux scale are applied afterwards.
+	var wg sync.WaitGroup
+	var dqErr, sciErr, auxErr error
+	var saturated []bool
+	if hasDQ {
+		excluded = make([]bool, width*height)
+		if fillSaturated {
+			saturated = make([]bool, width*height)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			dqErr = src.StreamPlane(ctx, "asdf:dq", astroio.ReadOptions{ExactIntegerDQ: true}, rowWriterFunc(func(_ context.Context, row astroio.Row) error {
+				if len(row.ExactDQ) != width || row.Y >= height {
+					return fmt.Errorf("ASDF DQ dimensions do not match data")
+				}
+				mask := excluded[row.Y*width : (row.Y+1)*width]
+				for i, bits := range row.ExactDQ {
+					mask[i] = bits&asdfDQExcluded != 0
+				}
+				if saturated != nil {
+					sat := saturated[row.Y*width : (row.Y+1)*width]
+					for i, bits := range row.ExactDQ {
+						sat[i] = mask[i] && bits&asdfDQSaturated != 0 && bits&asdfDQNonScience == 0
+					}
+				}
+				return nil
+			}))
+		}()
+	}
+	if needSci {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			plane, readErr := src.ReadPlane(ctx, "asdf:data", astroio.ReadOptions{})
+			if readErr != nil {
+				sciErr = readErr
+				return
+			}
+			sci = plane.Data
+		}()
+	}
+	// Only the ERR plane is sigma. VAR_* planes are intentionally not
+	// substituted: their variance semantics differ from drizzle's ERR input.
+	if needAux && hasErr {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			plane, readErr := src.ReadPlane(ctx, "asdf:err", astroio.ReadOptions{})
+			if readErr != nil {
+				auxErr = readErr
+				return
+			}
+			if plane.Width != width || plane.Height != height {
+				auxErr = fmt.Errorf("ASDF ERR dimensions do not match data")
+				return
+			}
+			errPix = plane.Data
+		}()
+	}
+	wg.Wait()
+	// Report failures in the order the planes were read before.
+	for _, e := range []error{dqErr, sciErr, auxErr} {
+		if e != nil {
+			return nil, nil, nil, e
+		}
+	}
+	if saturated != nil {
+		if sci != nil {
+			fillSaturatedCores(sci, errPix, excluded, saturated, width, height)
+		} else {
+			// Mask-only load: report every core as filled. A core with no
+			// usable neighbour (rare) stays excluded in a science load.
+			for i, sat := range saturated {
+				if sat {
+					excluded[i] = false
+				}
+			}
+		}
+	}
+	for i := range sci {
+		if excluded != nil && excluded[i] {
+			sci[i] = float32(math.NaN())
+		} else if scaled {
+			sci[i] *= scale
+		}
+	}
+	if scaled {
+		for i := range errPix {
+			errPix[i] *= scale
+		}
 	}
 	return sci, errPix, excluded, nil
 }
@@ -622,7 +798,7 @@ func diagnosticDQMasks(hdu fitsio.HDU, file *fitsio.File, inst instrument.Info) 
 // input, preserving the same DQ interpretation used by normal input loading.
 func LoadDiagnosticMasks(in Input) (excluded, repaired []bool, err error) {
 	if isASDFPath(in.Path) {
-		_, _, excluded, err := loadASDFPlanes(in.Path, false)
+		_, _, excluded, err := loadASDFPlanesFill(in.Path, false, false, in.FillSaturated)
 		return excluded, nil, err
 	}
 	file, err := fitsio.LoadFile(in.Path)

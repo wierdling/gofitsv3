@@ -3,10 +3,24 @@ package render
 import (
 	"math"
 
+	"gofitsv3/internal/parallel"
 	"gofitsv3/internal/stretch"
 )
 
 func ComposeRGB(r, g, b []float32, width, height int, modeR, modeG, modeB stretch.Mode) []byte {
+	buf := NewRGBABuffer(width, height)
+	if buf == nil {
+		return nil
+	}
+	FillChannel(buf, 0, r)
+	FillChannel(buf, 1, g)
+	FillChannel(buf, 2, b)
+	return buf
+}
+
+// NewRGBABuffer returns an opaque black RGBA buffer for a width x height
+// image, or nil when the size is invalid or overflows.
+func NewRGBABuffer(width, height int) []byte {
 	if width <= 0 || height <= 0 || width > int(^uint(0)>>1)/height {
 		return nil
 	}
@@ -15,16 +29,24 @@ func ComposeRGB(r, g, b []float32, width, height int, modeR, modeG, modeB stretc
 		return nil
 	}
 	buf := make([]byte, total*4)
-	for i := 0; i < total; i++ {
-		pr := apply(r, i)
-		pg := apply(g, i)
-		pb := apply(b, i)
-		buf[i*4] = toByte(pr)
-		buf[i*4+1] = toByte(pg)
-		buf[i*4+2] = toByte(pb)
-		buf[i*4+3] = 255
-	}
+	parallel.Range(total, func(start, end int) {
+		for i := start; i < end; i++ {
+			buf[i*4+3] = 255
+		}
+	})
 	return buf
+}
+
+// FillChannel writes one stretched channel (values in [0,1]) into byte slot
+// 0 (red), 1 (green) or 2 (blue) of an RGBA buffer. Pixels beyond the end of
+// the channel are written as 0. Filling the buffer one channel at a time lets
+// the caller release each stretched plane before producing the next.
+func FillChannel(buf []byte, slot int, pixels []float32) {
+	parallel.Range(len(buf)/4, func(start, end int) {
+		for i := start; i < end; i++ {
+			buf[i*4+slot] = toByte(apply(pixels, i))
+		}
+	})
 }
 
 func apply(arr []float32, idx int) float32 {

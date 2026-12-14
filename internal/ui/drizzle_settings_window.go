@@ -186,6 +186,9 @@ func showDrizzleSettingsDialog(win fyne.Window, current models.DrizzleSettings, 
 	sbNormCheck := widget.NewCheck("Normalize mixed-scale chips by surface brightness", nil)
 	sbNormCheck.SetChecked(current.SurfaceBrightnessNorm)
 
+	fillSaturatedCheck := widget.NewCheck("Fill saturated star cores with the star's brightest valid pixel (Roman/JWST ASDF)", nil)
+	fillSaturatedCheck.SetChecked(current.FillSaturatedCores)
+
 	diagnosticProductsCheck := widget.NewCheck("Save diagnostic mosaic products (WHT, NCONTRIB, CTX, CRMASK, DQ, SKYMODEL, SEAM)", nil)
 	diagnosticProductsCheck.SetChecked(current.DiagnosticProducts)
 
@@ -224,6 +227,8 @@ func showDrizzleSettingsDialog(win fyne.Window, current models.DrizzleSettings, 
 			"Final Kernel: used during the final combination pass.\n" +
 			"Weighting: Uniform ignores EXPTIME; Exposure Time matches classic drizzle EXP weighting; ERR uses the ERR plane.\n" +
 			"Surface brightness normalization: for mixed-scale chips such as WFPC2 PC+WF, scales chip pixels by mapped pixel area before drizzle.\n" +
+			"Saturated cores: Roman/JWST ASDF pixels saturated in every read have no value and leave holes in star centers.\n" +
+			"  When on, each core is set to the brightest valid pixel touching it. Not photometric.\n" +
 			"Lanczos kernels: only appropriate when PixFrac = 1.0.\n" +
 			"CR Seed SNR: signal-to-noise threshold for seeding a CR candidate (default 4.0).\n" +
 			"CR Deriv Scale: sharpness term weight in the CR rejection test (default 1.2).\n" +
@@ -243,6 +248,7 @@ func showDrizzleSettingsDialog(win fyne.Window, current models.DrizzleSettings, 
 		widget.NewFormItem("Final Kernel", finalSelect),
 		widget.NewFormItem("Weighting", weightSelect),
 		widget.NewFormItem("Surface Brightness", sbNormCheck),
+		widget.NewFormItem("Saturated Cores", fillSaturatedCheck),
 		widget.NewFormItem("Diagnostics", diagnosticProductsCheck),
 		widget.NewFormItem("CR Seed SNR", crSeedSNREntry),
 		widget.NewFormItem("CR Deriv Scale", crDerivScaleEntry),
@@ -301,6 +307,7 @@ func showDrizzleSettingsDialog(win fyne.Window, current models.DrizzleSettings, 
 			FinalKernel:           finalKernel,
 			WeightingMode:         weightingMode,
 			SurfaceBrightnessNorm: sbNormCheck.Checked,
+			FillSaturatedCores:    fillSaturatedCheck.Checked,
 			DiagnosticProducts:    diagnosticProductsCheck.Checked,
 			CRSeedSNR:             crSNRVal,
 			CRDerivScale:          crDSVal,

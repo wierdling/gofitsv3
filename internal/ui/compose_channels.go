@@ -5,32 +5,19 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"path/filepath"
 	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
-	"fyne.io/fyne/v2/storage"
 	"fyne.io/fyne/v2/widget"
 
 	"gofitsv3/internal/debuglog"
 	"gofitsv3/internal/fitsio"
 	"gofitsv3/internal/models"
+	"gofitsv3/internal/mosaic"
 	"gofitsv3/internal/processing"
 )
-
-func (ws *composeWorkspace) applyDedicatedL(b []byte, w, h int, settings models.LRGBSettings, dedicated *models.LoadedImage) ([]byte, error) {
-	if !settings.Enabled || dedicated == nil || settings.LuminanceWeight <= 0 {
-		return b, nil
-	}
-	ld, _ := processing.ApplyStretchParallel(dedicated)
-	return processing.ApplyDedicatedLToRGBA(b, ld.Pixels, ld.Width, ld.Height, w, h, processing.LRGBConfig{
-		LuminanceWeight:      settings.LuminanceWeight,
-		ChrominanceSmoothing: settings.ChrominanceSmoothing,
-		SyntheticWeights:     settings.SyntheticWeights,
-	})
-}
 
 func (ws *composeWorkspace) loadChannel(idx int) {
 	showSingleFITSOpenDialog(ws.app, ws.win, func(path string) {
@@ -69,6 +56,9 @@ func (ws *composeWorkspace) loadChannel(idx int) {
 			// this slot (and only if the dialog was not cancelled), so an older
 			// file cannot win and renders never see a half-written slot.
 			job.finish(func() {
+				// The replaced channel and the decode buffers are garbage
+				// once this returns; give that memory back.
+				defer func() { go mosaic.ReleaseMemory() }()
 				if !ws.loadRequestStillCurrent(slot, request, session) {
 					if loadErr == nil && diskLoad {
 						go ws.cleanupLargeArtifactIfCurrent(artifact)
@@ -107,87 +97,41 @@ func (ws *composeWorkspace) loadChannel(idx int) {
 	})
 }
 
-// Dedicated L is intentionally an in-memory Compose input for now. Keeping
-// it separate from the three color slots avoids treating it as an overlay
-// while still giving it the same persisted ChannelState metadata.
-func (ws *composeWorkspace) loadDedicatedL() {
-	if ws.largeMode {
-		dialog.ShowInformation("Dedicated L unavailable", "Dedicated luminance loading is not available in disk-backed Compose yet.", ws.win)
-		return
-	}
-	fd := dialog.NewFileOpen(func(r fyne.URIReadCloser, err error) {
-		if err != nil || r == nil {
-			return
-		}
-		path := r.URI().Path()
-		ws.app.Preferences().SetString("lastDir", filepath.Dir(path))
-		ws.lrgbMu.Lock()
-		ws.lrgbGeneration++
-		requestGeneration := ws.lrgbGeneration
-		ws.lrgbMu.Unlock()
-		job := startUIJob(&ws.modalJobs, "Loading Dedicated L", "Reading FITS data...", ws.win)
-		go func() {
-			img, loadErr := loadImageFromPath(path)
-			if loadErr == nil && img.HDU.Data.Width <= 0 || loadErr == nil && img.HDU.Data.Height <= 0 {
-				loadErr = errors.New("dedicated luminance image has invalid dimensions")
-			}
-			job.finish(func() {
-				if loadErr != nil {
-					dialog.ShowError(loadErr, ws.win)
-					return
-				}
-				ws.lrgbMu.Lock()
-				if ws.lrgbGeneration != requestGeneration {
-					ws.lrgbMu.Unlock()
-					return
-				}
-				ws.dedicatedL = img
-				ws.lrgbSettings.DedicatedLPath = path
-				ws.lrgbSettings.DedicatedLState = channelStateFromImage(img)
-				ws.lrgbGeneration++
-				ws.lrgbMu.Unlock()
-				if ws.controlSets != nil {
-					ws.refresh()
-				}
-				ws.updateMenus()
-				ws.refresh()
-			}, nil)
-		}()
-	}, ws.win)
-	fd.SetFilter(storage.NewExtensionFileFilter([]string{".fits", ".fit", ".fts"}))
-	if last := ws.app.Preferences().String("lastDir"); last != "" {
-		if l, err := storage.ListerForURI(storage.NewFileURI(last)); err == nil {
-			fd.SetLocation(l)
-		}
-	}
-	fd.SetView(dialog.ListView)
-	sizeFileDialog(fd)
-	fd.Show()
-}
-
-func (ws *composeWorkspace) clearDedicatedL() {
-	ws.lrgbMu.Lock()
-	ws.dedicatedL = nil
-	ws.lrgbSettings.DedicatedLPath = ""
-	ws.lrgbSettings.DedicatedLState = models.ChannelState{}
-	ws.lrgbGeneration++
-	ws.lrgbMu.Unlock()
-	ws.refresh()
-	ws.updateMenus()
-}
-
-func (ws *composeWorkspace) compositeImageForEdit() *image.RGBA {
+// compositeImageForEdit renders the full-resolution composite from a snapshot
+// taken on the UI goroutine. It is safe to call from a worker.
+func (ws *composeWorkspace) compositeImageForEdit(ctx context.Context, in *composeRenderInput) *image.RGBA {
 	// Always render from the save-gated snapshot. The cached composite
 	// viewport may have been produced while a temporary Before/After
 	// comparison override was active and must never leak into Export to Edit.
-	buf, w, h, _, err := ws.composeRGB(context.Background(), ws.snapshotRenderInput(), nil)
+	buf, w, h, _, err := ws.composeRGB(ctx, in, nil)
 	if err != nil || buf == nil {
 		return nil
 	}
-	buf = processing.ApplyRGBLevels(buf, ws.levels)
-	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	copy(img.Pix, buf)
-	return img
+	levels := in.levels
+	buf = processing.ApplyRGBLevels(buf, &levels)
+	return rgbaImageFromBuffer(buf, w, h)
+}
+
+// sendCompositeToEdit composes the in-memory composite in the background and
+// hands it to the Edit tab. Composing a large image takes seconds, so it does
+// not run on the UI goroutine. emptyTitle is the dialog title used when there
+// is nothing to send.
+func (ws *composeWorkspace) sendCompositeToEdit(emptyTitle string) {
+	in := ws.snapshotRenderInput()
+	job := startUIJob(&ws.modalJobs, "Send to Edit", "Composing full-resolution image…", ws.win)
+	go func() {
+		img := ws.compositeImageForEdit(job.ctx, in)
+		mosaic.ReleaseMemory()
+		job.finish(func() {
+			if img == nil {
+				dialog.ShowInformation(emptyTitle, "Compose all three channels first.", ws.win)
+				return
+			}
+			if err := globalExportToEdit(editImageHandoff{memory: img}); err != nil {
+				dialog.ShowError(err, ws.win)
+			}
+		}, nil)
+	}()
 }
 
 func (ws *composeWorkspace) startLargeEditSnapshot(d composeCompositeDescriptor, levelSnapshot models.RgbLevels) {
@@ -264,14 +208,7 @@ func (ws *composeWorkspace) sendToEdit() {
 		dialog.ShowInformation("Build Composite first", "Build the composite before sending it to Edit.", ws.win)
 		return
 	}
-	img := ws.compositeImageForEdit()
-	if img == nil {
-		dialog.ShowInformation("Nothing to send", "Compose all three channels first.", ws.win)
-		return
-	}
-	if err := globalExportToEdit(editImageHandoff{memory: img}); err != nil {
-		dialog.ShowError(err, ws.win)
-	}
+	ws.sendCompositeToEdit("Nothing to send")
 }
 
 // Register package-level callback so the preview window can inject an image

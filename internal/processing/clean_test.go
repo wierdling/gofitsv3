@@ -147,3 +147,70 @@ func TestRemoveCosmicRaysHandlesShorterMasterMask(t *testing.T) {
 		t.Fatalf("cleaned length = %d, want %d", len(cleaned), len(pixels))
 	}
 }
+
+// On a frame large enough to use the row-parallel loops, exactly the injected
+// cosmic rays (and nothing else) are flagged, including ones on rows next to
+// the frame border and under a rotated blot mapping, and repeated runs give
+// the same mask.
+func TestBuildCRMasksFromModelLargeFrameParallelRows(t *testing.T) {
+	const width, height = 400, 300
+	const outW, outH = 600, 600
+	model := make([]float32, outW*outH)
+	for i := range model {
+		model[i] = 100 + 0.02*float32(i%outW) + 0.01*float32(i/outW)
+	}
+	// Rotation by about 10 degrees plus a shift, as a full-WCS MapFunc would give.
+	const c, s = 0.9848, 0.1736
+	mapFunc := func(x, y float64) (float64, float64) { return c*x - s*y + 120, s*x + c*y + 60 }
+	pixels := make([]float32, width*height)
+	for y := 0; y < height; y++ {
+		for x := 0; x < width; x++ {
+			ox, oy := mapFunc(float64(x), float64(y))
+			pixels[y*width+x] = float32(100 + 0.02*ox + 0.01*oy)
+		}
+	}
+	hits := map[int]bool{}
+	for y := 1; y < height-1; y += 7 {
+		x := 1 + (y*37)%(width-2)
+		pixels[y*width+x] += 500
+		hits[y*width+x] = true
+	}
+	frame := FrameInfo{Pixels: pixels, Width: width, Height: height, Sigma: 1, MapFunc: mapFunc}
+	opts := DrizzleStyleCROptions{SeedSNR: 4, DerivScale: 1.2}
+	first := BuildCRMasksFromModel([]FrameInfo{frame}, model, outW, outH, 0, 0, 1, opts)[0]
+	if len(first) != width*height {
+		t.Fatalf("mask has %d pixels, want %d", len(first), width*height)
+	}
+	for idx, flagged := range first {
+		if flagged != hits[idx] {
+			t.Fatalf("pixel (%d,%d): flagged=%v, injected=%v", idx%width, idx/width, flagged, hits[idx])
+		}
+	}
+	if len(hits) < 40 {
+		t.Fatalf("only %d cosmic rays injected", len(hits))
+	}
+	for run := 0; run < 3; run++ {
+		again := BuildCRMasksFromModel([]FrameInfo{frame}, model, outW, outH, 0, 0, 1, opts)[0]
+		for idx := range first {
+			if again[idx] != first[idx] {
+				t.Fatalf("run %d differs at pixel %d", run, idx)
+			}
+		}
+	}
+}
+
+func TestParallelRowsVisitsEachRowOnce(t *testing.T) {
+	for _, bounds := range [][2]int{{0, 0}, {0, 1}, {1, 63}, {0, 64}, {3, 1000}, {5, 2}} {
+		counts := make([]int32, 1001)
+		parallelRows(bounds[0], bounds[1], func(y int) { counts[y]++ })
+		for y, n := range counts {
+			want := int32(0)
+			if y >= bounds[0] && y < bounds[1] {
+				want = 1
+			}
+			if n != want {
+				t.Fatalf("rows [%d,%d): row %d visited %d times, want %d", bounds[0], bounds[1], y, n, want)
+			}
+		}
+	}
+}

@@ -356,3 +356,24 @@ func roundTripJSON[T any](t *testing.T, in T, out *T) {
 func containsJSONField(raw, field string) bool {
 	return raw != "" && strings.Contains(raw, `"`+field+`"`)
 }
+
+func TestOrangeLayerStateRoleRoundTrip(t *testing.T) {
+	project := ComposeProject{OverlayLayers: []OrangeLayerState{
+		{BlinkID: "overlay-1", Opacity: 0.5, Role: OverlayRoleLuminance},
+		{BlinkID: "overlay-2", Opacity: 1},
+	}}
+	data, err := json.Marshal(project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(data), `"role"`); got != 1 {
+		t.Fatalf("role keys in %s = %d, want 1 (colour role omitted)", data, got)
+	}
+	var decoded ComposeProject
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded.OverlayLayers) != 2 || !decoded.OverlayLayers[0].IsLuminance() || decoded.OverlayLayers[1].IsLuminance() {
+		t.Fatalf("decoded layers = %#v, want luminance then colour", decoded.OverlayLayers)
+	}
+}

@@ -360,3 +360,41 @@ func padFilter(filter string) string {
 	}
 	return filter[:8]
 }
+
+func TestDiscoverFilterFilesReportsUnreadableCandidates(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "r0001_wfi01_f146_cal.asdf"), []byte("not an asdf file"), 0o644); err != nil {
+		t.Fatalf("write candidate: %v", err)
+	}
+
+	_, err := DiscoverFilterFiles(dir)
+	if err == nil {
+		t.Fatalf("DiscoverFilterFiles succeeded on a directory with only an unreadable candidate")
+	}
+	msg := err.Error()
+	for _, want := range []string{"1 candidate file(s) could not be read", "r0001_wfi01_f146_cal.asdf", "ASDF"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("error %q does not contain %q", msg, want)
+		}
+	}
+}
+
+func TestDiscoverFilterFilesGroupsRomanWFIExposures(t *testing.T) {
+	dir := filepath.Join("..", "..", "TestImages", "Roman")
+	if _, err := os.Stat(filepath.Join(dir, "r0102808009001001001_0001_wfi07_f146_cal.asdf")); err != nil {
+		t.Skipf("real Roman fixtures unavailable: %v", err)
+	}
+	filesByFilter, err := DiscoverFilterFiles(dir)
+	if err != nil {
+		t.Fatalf("DiscoverFilterFiles: %v", err)
+	}
+	files := filesByFilter["F146"]
+	if len(files) == 0 {
+		t.Fatalf("no F146 group; groups = %v", reflect.ValueOf(filesByFilter).MapKeys())
+	}
+	for _, f := range files {
+		if f.Instrument != "WFI" || f.ExposureTime != "60.08694s" || f.DateObs != "2026-10-08" || f.ProposalID != "1028" || f.Product != "cal" {
+			t.Fatalf("Roman file %s = %+v", filepath.Base(f.Path), f)
+		}
+	}
+}

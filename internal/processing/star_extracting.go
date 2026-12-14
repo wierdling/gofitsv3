@@ -141,7 +141,13 @@ type Star struct {
 // ExtractAndLimitStars extracts stars and caps the result at maxStars brightest.
 // Use this instead of ExtractStars when you want to reuse the catalog across multiple calls.
 func ExtractAndLimitStars(pixels []float32, width, height int, thresholdSigma float64, minArea, maxStars int) []Star {
-	stars := ExtractStars(pixels, width, height, thresholdSigma, minArea)
+	return ExtractAndLimitStarsWithOptions(pixels, width, height, thresholdSigma, minArea, maxStars, StarExtractOptions{})
+}
+
+// ExtractAndLimitStarsWithOptions is ExtractAndLimitStars with adjustable
+// source filters.
+func ExtractAndLimitStarsWithOptions(pixels []float32, width, height int, thresholdSigma float64, minArea, maxStars int, opts StarExtractOptions) []Star {
+	stars := ExtractStarsWithOptions(pixels, width, height, thresholdSigma, minArea, opts)
 	if maxStars > 0 && len(stars) > maxStars {
 		debuglog.Log(fmt.Sprintf("ExtractAndLimitStars: %d sources found, capping at %d", len(stars), maxStars))
 		stars = stars[:maxStars]
@@ -215,6 +221,23 @@ func SelectSpatiallyDistributedStars(stars []Star, width, height, maxStars int) 
 }
 
 func ExtractStars(pixels []float32, width, height int, thresholdSigma float64, minArea int) []Star {
+	return ExtractStarsWithOptions(pixels, width, height, thresholdSigma, minArea, StarExtractOptions{})
+}
+
+// StarExtractOptions adjusts ExtractStars for data whose sources do not fit
+// its default assumptions.
+type StarExtractOptions struct {
+	// UndersampledPSF relaxes the compact-peak cosmic-ray tests for data
+	// whose stellar PSF is narrower than a pixel and whose cosmic rays were
+	// already removed by the pipeline (Roman WFI ramp fitting). The
+	// smoothed/original peak test is skipped and the peak/flux limit rises
+	// from 0.35 to 0.8, so a sharp star passes while a lone hot pixel is
+	// still rejected. Size, elongation and significance checks still apply.
+	UndersampledPSF bool
+}
+
+// ExtractStarsWithOptions is ExtractStars with adjustable source filters.
+func ExtractStarsWithOptions(pixels []float32, width, height int, thresholdSigma float64, minArea int, opts StarExtractOptions) []Star {
 	median, sigma := EstimateBackground(pixels)
 	threshold := median + (thresholdSigma * sigma)
 
@@ -329,7 +352,13 @@ func ExtractStars(pixels []float32, width, height int, thresholdSigma float64, m
 			// A compact stellar PSF (σ ≈ 0.85 px, HST-like) spreads flux across
 			// ~25 pixels in the smoothed blob, giving ratio ≈ 0.20–0.25.
 			// Threshold at 0.35 catches thick cosmic rays while keeping all realistic stellar PSFs.
-			if fluxSum > 0 && peakNetFlux/fluxSum > 0.35 {
+			// An undersampled star puts ~0.4-0.7 of its blob flux in the
+			// peak pixel; a lone hot pixel still exceeds 0.8.
+			spikeLimit := 0.35
+			if opts.UndersampledPSF {
+				spikeLimit = 0.8
+			}
+			if fluxSum > 0 && peakNetFlux/fluxSum > spikeLimit {
 				continue
 			}
 
@@ -355,7 +384,7 @@ func ExtractStars(pixels []float32, width, height int, thresholdSigma float64, m
 			// Computing both quantities relative to localBg removes the nebula-elevation
 			// bias that caused CRs on bright backgrounds to pass the global-median version.
 			// Increased to 0.25 to aggressively filter thicker cosmic rays.
-			if localOrigNet > 0 && localPeakNet/localOrigNet < 0.25 {
+			if !opts.UndersampledPSF && localOrigNet > 0 && localPeakNet/localOrigNet < 0.25 {
 				continue
 			}
 

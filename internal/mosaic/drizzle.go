@@ -8,11 +8,13 @@ import (
 	"math/bits"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"unsafe"
 
 	"gofitsv3/internal/astroio"
 	"gofitsv3/internal/debuglog"
@@ -109,6 +111,10 @@ type Input struct {
 	// NormalizeExposure is set. Zero or non-finite disables normalization for the
 	// frame even when NormalizeExposure is true.
 	ExposureScale float64
+	// FillSaturated makes disk loads of this ASDF input fill fully saturated
+	// pixels (SATURATED|DO_NOT_USE) with the brightest adjacent valid value
+	// instead of excluding them. Build sets it from Options.FillSaturatedCores.
+	FillSaturated bool
 }
 
 // newInputMapper is the single placement boundary for Mosaic. Native GWCS is
@@ -451,6 +457,11 @@ type Options struct {
 	// reference-grid pixel-area count rate before sky subtraction and drizzle.
 	// This is useful for mixed-scale instruments such as WFPC2 PC+WF.
 	SurfaceBrightnessNorm bool
+	// FillSaturatedCores fills fully saturated pixels of ASDF inputs (Roman WFI,
+	// JWST) with the brightest valid pixel next to each core, so saturated star
+	// cores are drizzled as flat tops instead of empty holes. Alignment is
+	// unaffected.
+	FillSaturatedCores bool
 	// KeepWeights retains the final output weight/coverage image in Result.Weights.
 	// Leave false for lower memory use. The final drizzle pass still allocates
 	// weights while normalizing the image, but setting this to false releases that
@@ -473,6 +484,11 @@ type Options struct {
 	// Ctx, when non-nil, allows Build to be cancelled. Build checks Ctx.Err()
 	// between frames and returns ErrCancelled if the context is done.
 	Ctx context.Context
+	// ConfirmLargeCanvas, when non-nil, is asked whether to continue when the
+	// output canvas fits in memory but exceeds canvasConfirmPixels. Returning
+	// false makes Build return ErrCancelled. It is called from the Build
+	// goroutine and may block. When nil, such a canvas is an error.
+	ConfirmLargeCanvas func(info CanvasSizeInfo) bool
 	// DebugOutputDir, when not empty, causes the drizzle process to output an individual
 	// FITS file for each input chip, exactly matching the footprint of the final combined mosaic.
 	DebugOutputDir string
@@ -489,6 +505,26 @@ type Options struct {
 	// FrameLoaderDiagnosticsCtx optionally returns matching DQ excluded/repaired
 	// masks for metadata-only streamed inputs. Existing loaders remain valid.
 	FrameLoaderDiagnosticsCtx func(ctx context.Context, in Input) (excluded, repaired []bool, err error)
+	// skipAux, set per pass inside Build, makes disk loads skip the ERR and WHT
+	// planes when the pass does not read them (see withoutAuxPlanes).
+	skipAux bool
+}
+
+// withoutAuxPlanes returns options for a pass that reads only science pixels,
+// so frames loaded from disk skip decoding the ERR and WHT planes.
+func (o Options) withoutAuxPlanes() Options {
+	o.skipAux = true
+	return o
+}
+
+// finalPassOptions returns the options the final drizzle pass loads frames
+// with: ERR and WHT are decoded only for ERR weighting, the one mode whose
+// pixel weights read them.
+func (o Options) finalPassOptions() Options {
+	if o.WeightingMode != WeightERR {
+		return o.withoutAuxPlanes()
+	}
+	return o
 }
 
 // ErrCancelled is returned by Build (or AlignInputsByStarsWithMode) when its
@@ -617,6 +653,63 @@ type StarAlignmentResult struct {
 	RScaleRMS              float64
 	RScaleMaxError         float64
 	Warnings               string
+	// ExposureGroup names the Roman WFI exposure this detector was aligned
+	// with as one unit (empty when it was aligned on its own); GroupMembers
+	// is the number of detectors in that exposure.
+	ExposureGroup string
+	GroupMembers  int
+	// GroupMatchedStars and GroupRMS describe the exposure's pooled fit (the
+	// detector's own MatchedStars and RMS cover only its footprint, which
+	// against a sparse reference may hold a few stars).
+	GroupMatchedStars int
+	GroupRMS          float64
+	// DetectorCheckStars and DetectorOffsetPx report the per-detector check
+	// of a grouped detector against independent stars: matched stars and the
+	// offset left under the exposure transform. DetectorRefined is true when
+	// the detector got its own residual on top of the exposure transform.
+	DetectorCheckStars int
+	DetectorOffsetPx   float64
+	DetectorRefined    bool
+	// AlignedVia names the route that produced an applied result (one of the
+	// AlignedVia* constants; empty for reference frames and failures).
+	// ProvisionalRetry is true when the fit passed only on the raw-catalog
+	// retry. BaseIndex is the input index of the image the fit was made
+	// against, or -1 for a pooled reference (a grouped Roman reference unit
+	// or several references); for a grouped base it names one detector of
+	// the base exposure.
+	AlignedVia       string
+	ProvisionalRetry bool
+	BaseIndex        int
+	// CenterShiftX/Y is how far the correction moves the frame's centre, in
+	// reference pixels (HasCenterShift false when it could not be computed).
+	CenterShiftX   float64
+	CenterShiftY   float64
+	HasCenterShift bool
+}
+
+// Alignment routes reported in StarAlignmentResult.AlignedVia.
+const (
+	AlignedViaDirect     = "direct"
+	AlignedViaChain      = "chain"
+	AlignedViaGroup      = "exposure"
+	AlignedViaGroupChain = "exposure chain"
+	AlignedViaPropagated = "sibling chip"
+)
+
+// AlignOptions controls AlignInputsByStarsReport.
+type AlignOptions struct {
+	Progress AlignProgress
+	// ByExposure aligns each Roman WFI exposure's detectors as one unit
+	// (TweakReg modes, all-Roman input lists only).
+	ByExposure bool
+}
+
+// AlignReport is the outcome of AlignInputsByStarsReport. Coverage lists,
+// for an all-Roman WFI input list, each exposure's missing, unreadable and
+// excluded detectors.
+type AlignReport struct {
+	Results  []StarAlignmentResult
+	Coverage []RomanExposureCoverage
 }
 
 type plannedInput struct {
@@ -629,6 +722,10 @@ type plannedInput struct {
 	// drizzle kernels so a single large frame can be interrupted partway through
 	// rather than only between frames. Returns true once the build is cancelled.
 	cancel func() bool
+	// grid, when non-nil, replaces the exact per-pixel mapping with a measured
+	// interpolation grid (see pixelMapGrid). It is built per pass and dropped
+	// afterwards, so grids never accumulate across frames.
+	grid *pixelMapGrid
 }
 
 // drizzleDiagnostics is intentionally a compact, optional side accumulator.
@@ -713,9 +810,20 @@ func (p *plannedInput) cancelled() bool {
 	return p.cancel != nil && p.cancel()
 }
 
-// mapPixel projects a 0-indexed source pixel through the full WCS pipeline
-// then applies any manual offset/affine correction in reference-pixel space.
+// mapPixel maps a 0-indexed source pixel to reference-pixel space: through the
+// interpolation grid when the frame has one, otherwise through mapPixelExact.
 func (p *plannedInput) mapPixel(x, y float64) (float64, float64) {
+	if p.grid != nil {
+		if rx, ry, ok := p.grid.at(x, y); ok {
+			return rx, ry
+		}
+	}
+	return p.mapPixelExact(x, y)
+}
+
+// mapPixelExact projects a 0-indexed source pixel through the full WCS pipeline
+// then applies any manual offset/affine correction in reference-pixel space.
+func (p *plannedInput) mapPixelExact(x, y float64) (float64, float64) {
 	if p.mapper != nil {
 		rx, ry := p.mapper.MapPixel(x, y)
 		rx += p.input.OffsetX
@@ -791,6 +899,9 @@ func Build(inputs []Input, options Options) (*Result, error) {
 		return nil, fmt.Errorf("no FITS inputs selected")
 	}
 	logMemStats("before planning")
+	// Every pass reloads each frame; keep each ASDF file's block table and
+	// metadata for the build so only the first load parses the file.
+	defer retainASDFPixelCache()()
 
 	// Lock the output grid to a ReferenceOnly baseline at inputs[0]: the baseline
 	// defines the exact output canvas (dimensions, origin, plate scale), so every
@@ -834,6 +945,17 @@ func Build(inputs []Input, options Options) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	if options.FillSaturatedCores {
+		for i := range planned {
+			in := &planned[i].input
+			if !isASDFPath(in.Path) {
+				continue
+			}
+			in.FillSaturated = true
+			// Preloaded pixels already have the cores excluded; reload from disk.
+			in.HDU.Data.Pixels, in.ERRPixels, in.DQExcluded = nil, nil, nil
+		}
+	}
 
 	// When locking to the baseline frame, discard the data-derived footprint and
 	// pin the canvas to the baseline's exact pixel grid (origin 0,0 at Scale 1),
@@ -865,10 +987,10 @@ func Build(inputs []Input, options Options) (*Result, error) {
 	// canvas so large the output allocation crashes the process with an OOM
 	// panic instead of a reportable error. Reject implausible canvases here,
 	// at the single chokepoint where width/height are derived from the
-	// per-frame bounds.
-	const maxCanvasPixels = 500_000_000 // ~2GB per float32 buffer
-	if int64(width)*int64(height) > maxCanvasPixels {
-		return nil, fmt.Errorf("output canvas too large (%dx%d = %d pixels); check for a misaligned or badly-WCS'd input frame", width, height, int64(width)*int64(height))
+	// per-frame bounds. The limit follows the machine's physical memory; a
+	// canvas that fits but is unusually large goes to ConfirmLargeCanvas.
+	if err := checkCanvasSize(width, height, options); err != nil {
+		return nil, err
 	}
 
 	includedCount := 0
@@ -897,10 +1019,12 @@ func Build(inputs []Input, options Options) (*Result, error) {
 	logMemStats("after planning")
 	options.reportProgress("Sky subtraction", 0, 0)
 	debuglog.Log("Build: calling planSkysub")
+	skyStart := stageStart()
 	skyOffset, skyPlanes, skyApplied, skyValues, err := planSkysub(planned, options)
 	if err != nil {
 		return nil, err
 	}
+	logStage("sky planning", skyStart, len(dataPlanned), skyConcurrency())
 	debuglog.Log("Build: planSkysub done")
 	for i := range planned {
 		if planned[i].input.ReferenceOnly || !skyApplied[i] {
@@ -930,6 +1054,9 @@ func Build(inputs []Input, options Options) (*Result, error) {
 		if err != nil {
 			return nil, err
 		}
+		// The CR model and worker buffers are garbage now; hand them back
+		// before the output accumulators are allocated.
+		ReleaseMemory()
 		logMemStats("CR done")
 	}
 
@@ -954,6 +1081,7 @@ func Build(inputs []Input, options Options) (*Result, error) {
 	}
 	finalKernel := options.FinalKernel
 	finalSlot := 0
+	finalStart := stageStart()
 
 	var debugBaseHeader fitsio.Header
 	if options.DebugOutputDir != "" {
@@ -962,6 +1090,23 @@ func Build(inputs []Input, options Options) (*Result, error) {
 		}
 		debugBaseHeader = buildOutputHeader(wcsReferenceInput(inputs), firstPlannedDataInput(planned), width, height, minX, minY, options.Scale, 1)
 	}
+
+	// The next frame loads while the current one drizzles. Frames arrive in
+	// order, so a load error is reported at its own frame.
+	loadOptions := options.finalPassOptions()
+	prefetch := startFramePrefetch(len(dataPlanned), func(slot int) preparedFrame {
+		if err := options.cancelled(); err != nil {
+			return preparedFrame{err: err}
+		}
+		pi := dataPlanned[slot]
+		p := planned[pi].withPixelMapGrid()
+		sci, errPix, whtPix, err := prepareFramePixels(p, loadOptions, skyOffset[pi], skyPlanes[pi])
+		if err != nil {
+			return preparedFrame{err: fmt.Errorf("load frame %s: %w", InputKey(planned[pi].input), err)}
+		}
+		return preparedFrame{sci: sci, errPix: errPix, whtPix: whtPix, grid: p.grid}
+	})
+	defer prefetch.close()
 
 	for i := range planned {
 		if planned[i].input.ReferenceOnly {
@@ -973,10 +1118,12 @@ func Build(inputs []Input, options Options) (*Result, error) {
 		options.reportProgress("Drizzling", finalSlot, len(dataPlanned))
 		finalSlot++
 		debuglog.Log(fmt.Sprintf("Build: final drizzle frame %d (%s)", finalSlot, InputKey(planned[i].input)))
-		pixels, errPix, whtPix, perr := prepareFramePixels(planned[i], options, skyOffset[i], skyPlanes[i])
-		if perr != nil {
-			return nil, fmt.Errorf("load frame %s: %w", InputKey(planned[i].input), perr)
+		frame := prefetch.next()
+		if frame.err != nil {
+			return nil, frame.err
 		}
+		pixels, errPix, whtPix := frame.sci, frame.errPix, frame.whtPix
+		planned[i].grid = frame.grid
 		// drizzlePlannedInput reads weights from planned[i].input.WeightPixels
 		// (combined working frames) or ERRPixels (ordinary frames).
 		planned[i].input.ERRPixels = errPix
@@ -1059,11 +1206,13 @@ func Build(inputs []Input, options Options) (*Result, error) {
 			}
 		}
 
-		// Release this frame's pixels before loading the next one so peak memory
-		// stays at roughly one input frame plus the output accumulators.
+		// Release this frame's pixels so peak memory stays at roughly two input
+		// frames (this one and the prefetched next one) plus the output
+		// accumulators.
 		pixels = nil
 		planned[i].input.ERRPixels = nil
 		planned[i].input.WeightPixels = nil
+		planned[i].grid = nil
 		if finalSlot%8 == 0 {
 			logMemStats(fmt.Sprintf("drizzled %d/%d frames", finalSlot, len(dataPlanned)))
 		}
@@ -1076,6 +1225,7 @@ func Build(inputs []Input, options Options) (*Result, error) {
 	if err := options.cancelled(); err != nil {
 		return nil, err
 	}
+	logStage("final drizzle", finalStart, len(dataPlanned), cpuWorkers())
 	debuglog.Log("Build: normalizing accumulated image")
 	normalizeAccumulatedImage(sums, weights)
 	logMemStats("finalized")
@@ -1126,7 +1276,6 @@ func Build(inputs []Input, options Options) (*Result, error) {
 
 	result := &Result{
 		Pixels:              sums,
-		Weights:             weights,
 		Width:               width,
 		Height:              height,
 		OriginX:             minX,
@@ -1136,6 +1285,11 @@ func Build(inputs []Input, options Options) (*Result, error) {
 		Inputs:              statuses,
 		InputFootprints:     footprints,
 		InputFootprintPaths: footprintPaths,
+	}
+	// The weight plane is as large as the image; keep it only for callers
+	// that asked for it or for the diagnostic WHT product.
+	if options.KeepWeights || options.DiagnosticProducts {
+		result.Weights = weights
 	}
 	if diagnostics != nil {
 		result.NContrib = diagnostics.ncontrib
@@ -1196,6 +1350,9 @@ func DrizzleOrder(inputs []Input) []int {
 // If statuses is nil or a different length it is ignored.
 func SortInputsByWCSDistance(inputs []Input, statuses []InputStatus) {
 	if len(inputs) < 2 {
+		return
+	}
+	if sortRomanWFIInputs(inputs, statuses) {
 		return
 	}
 
@@ -1354,6 +1511,169 @@ func SortInputsByWCSDistance(inputs []Input, statuses []InputStatus) {
 	}
 }
 
+// romanWFIDetectorToken matches the detector part of a Roman file name
+// (r..._0001_wfi07_f146_cal.asdf), so names differing only by detector share
+// one exposure key.
+var romanWFIDetectorToken = regexp.MustCompile(`(?i)_wfi\d{2}`)
+
+// romanBoresightDistances returns, per exposure key, the angular separation
+// in degrees between that exposure's boresight (RA_V1/DEC_V1) and the
+// reference exposure's. The focal plane is rigid, so this is how far any one
+// detector (WFI01 included) moved between the two exposures, and it works
+// when an exposure's files do not include that detector. ok is false when any
+// input lacks the boresight cards.
+func romanBoresightDistances(inputs []Input, exposures []string) (dist map[string]float64, ok bool) {
+	const rad = math.Pi / 180
+	type radec struct{ ra, dec float64 }
+	pos := make(map[string]radec, len(inputs)/18+1)
+	for i, in := range inputs {
+		ra, okRA := fitsio.HeaderFloat(in.HDU.Header, "RA_V1")
+		dec, okDec := fitsio.HeaderFloat(in.HDU.Header, "DEC_V1")
+		if !okRA || !okDec {
+			return nil, false
+		}
+		if _, seen := pos[exposures[i]]; !seen {
+			pos[exposures[i]] = radec{ra * rad, dec * rad}
+		}
+	}
+	ref := pos[exposures[0]]
+	dist = make(map[string]float64, len(pos))
+	for exposure, p := range pos {
+		// Haversine: stable for the small separations between dithers.
+		sinDec, sinRA := math.Sin((p.dec-ref.dec)/2), math.Sin((p.ra-ref.ra)/2)
+		h := sinDec*sinDec + math.Cos(p.dec)*math.Cos(ref.dec)*sinRA*sinRA
+		dist[exposure] = 2 * math.Asin(math.Sqrt(math.Min(1, h))) / rad
+	}
+	return dist, true
+}
+
+// romanExposureDistances returns, per exposure key, how far that exposure
+// lies from the reference exposure. Boresight separation is used when every
+// input carries it (romanBoresightDistances). Otherwise it is how far the
+// exposure's anchor detector center lies from the reference exposure's anchor
+// detector center, in reference pixels. The anchor is WFI01, or the reference
+// exposure's lowest detector when it has no WFI01, so the same detector is
+// compared across exposures and the focal-plane offset between detectors
+// does not enter. Exposures without the anchor detector, or whose WCS cannot
+// be projected, get +Inf.
+func romanExposureDistances(inputs []Input, exposures []string, detectors []int) map[string]float64 {
+	if dist, ok := romanBoresightDistances(inputs, exposures); ok {
+		return dist
+	}
+
+	anchor := 0
+	for i := range inputs {
+		if exposures[i] == exposures[0] && (anchor == 0 || detectors[i] < anchor) {
+			anchor = detectors[i]
+		}
+	}
+	chip := make(map[string]int, len(inputs)/18+1)
+	for i := range inputs {
+		if _, ok := chip[exposures[i]]; !ok && detectors[i] == anchor {
+			chip[exposures[i]] = i
+		}
+	}
+
+	ref := inputs[chip[exposures[0]]]
+	refX, refY := float64(ref.HDU.Data.Width)/2, float64(ref.HDU.Data.Height)/2
+	dist := make(map[string]float64, len(chip))
+	for i := range inputs {
+		exposure := exposures[i]
+		if _, done := dist[exposure]; done {
+			continue
+		}
+		dist[exposure] = math.Inf(1)
+		ci, ok := chip[exposure]
+		if !ok {
+			continue
+		}
+		if exposure == exposures[0] {
+			dist[exposure] = 0
+			continue
+		}
+		in := inputs[ci]
+		mapper, err := newInputMapper(in, ref)
+		if err != nil {
+			continue
+		}
+		x, y := mapper.MapPixel(float64(in.HDU.Data.Width)/2, float64(in.HDU.Data.Height)/2)
+		if d := math.Hypot(x-refX, y-refY); !math.IsNaN(d) {
+			dist[exposure] = d
+		}
+	}
+	return dist
+}
+
+// sortRomanWFIInputs orders an all-Roman-WFI input list by exposure, then by
+// detector number (WFI01..WFI18), and reports whether it did so. Exposures
+// run nearest first: the reference's own exposure, then the others by how far
+// their pointing (and so their WFI01) lies from the reference exposure's (see
+// romanExposureDistances), ties and unplaceable exposures by name.
+// Overlapping dithers of one detector would otherwise be clustered together
+// by the location grouping in SortInputsByWCSDistance. inputs[0] (the
+// reference) stays first; the rest keep exposure/detector order.
+func sortRomanWFIInputs(inputs []Input, statuses []InputStatus) bool {
+	type romanKey struct {
+		exposure string
+		detector int
+	}
+	keys := make([]romanKey, len(inputs))
+	for i, in := range inputs {
+		key, _, n, ok := romanExposureKey(in)
+		if !ok {
+			return false
+		}
+		keys[i] = romanKey{exposure: key, detector: n}
+	}
+
+	exposures := make([]string, len(inputs))
+	detectors := make([]int, len(inputs))
+	for i, k := range keys {
+		exposures[i], detectors[i] = k.exposure, k.detector
+	}
+	dist := romanExposureDistances(inputs, exposures, detectors)
+
+	order := make([]int, len(inputs))
+	for i := range order {
+		order[i] = i
+	}
+	sort.SliceStable(order, func(a, b int) bool {
+		ka, kb := keys[order[a]], keys[order[b]]
+		if ka.exposure != kb.exposure {
+			if da, db := dist[ka.exposure], dist[kb.exposure]; da != db {
+				return da < db
+			}
+			return ka.exposure < kb.exposure
+		}
+		if ka.detector != kb.detector {
+			return ka.detector < kb.detector
+		}
+		return inputs[order[a]].SCIExt < inputs[order[b]].SCIExt
+	})
+	// Keep the reference literally first, as SortInputsByWCSDistance does.
+	for i, src := range order {
+		if src == 0 {
+			copy(order[1:i+1], order[:i])
+			order[0] = 0
+			break
+		}
+	}
+
+	sortedIn := make([]Input, len(inputs))
+	for dst, src := range order {
+		sortedIn[dst] = inputs[src]
+	}
+	copy(inputs, sortedIn)
+	if len(statuses) == len(inputs) {
+		sortedSt := make([]InputStatus, len(statuses))
+		for dst, src := range order {
+			sortedSt[dst] = statuses[src]
+		}
+		copy(statuses, sortedSt)
+	}
+	return true
+}
+
 // sortedByDistFromRef returns indices 1..len(inputs)-1 sorted by ascending
 // distance of each input's image center from the reference image center (index 0),
 // computed via WCS projection.  Inputs whose WCS cannot be parsed sort last.
@@ -1419,6 +1739,8 @@ func propagateSameExposureAlignment(inputs []Input, results []StarAlignmentResul
 				MatchedStars:       results[j].MatchedStars,
 				RMS:                results[j].RMS,
 				MaxError:           results[j].MaxError,
+				AlignedVia:         AlignedViaPropagated,
+				BaseIndex:          j,
 			}
 			aligned[i] = true
 			filled++
@@ -1433,6 +1755,32 @@ func propagateSameExposureAlignment(inputs []Input, results []StarAlignmentResul
 // image warp). It is deliberately conservative — it never rules out a genuine
 // overlap, only skips pairs clearly too far apart — so it is safe to gate the
 // expensive warp+star-match chain fallback on it.
+// resolveProvisionalFits settles the direct fits held back as provisional
+// (raw-catalog retry only) once the chain fallback is exhausted. A frame the
+// chain aligned keeps its chain fit; any other takes its provisional fit. It
+// empties provisional and reports whether any frame became aligned, so the
+// caller can run another chain pass seeded by those frames.
+func resolveProvisionalFits(inputs []Input, ordered []int, provisional map[int]StarAlignmentResult, aligned []bool, results []StarAlignmentResult, lastErr []string) bool {
+	accepted := false
+	for _, i := range ordered {
+		res, ok := provisional[i]
+		if !ok {
+			continue
+		}
+		delete(provisional, i)
+		if aligned[i] {
+			debuglog.Log(fmt.Sprintf("AlignInputsByStarsWithMode: provisional direct fit for source=%s replaced by chain fit", InputKey(inputs[i])))
+			continue
+		}
+		results[i] = res
+		aligned[i] = true
+		lastErr[i] = ""
+		accepted = true
+		debuglog.Log(fmt.Sprintf("AlignInputsByStarsWithMode: provisional direct fit accepted for source=%s (no chain alignment found)", InputKey(inputs[i])))
+	}
+	return accepted
+}
+
 func framesMayOverlap(a, b Input) bool {
 	dist, err := processing.CenterDistInRefPixels(
 		a.HDU.Header, a.HDU.Data.Width, a.HDU.Data.Height,
@@ -1446,13 +1794,29 @@ func framesMayOverlap(a, b Input) bool {
 	return dist <= (diagA+diagB)/2
 }
 
+// AlignInputsByStarsWithMode aligns every input to the reference(s). Roman
+// WFI exposures are aligned as one unit each (see AlignInputsByStarsReport).
 func AlignInputsByStarsWithMode(inputs []Input, numRefs int, mode AlignmentMode, searchRadiusArcsec float64, progress ...AlignProgress) ([]StarAlignmentResult, error) {
-	debuglog.Log(fmt.Sprintf("AlignInputsByStarsWithMode: starting files=[%s]", alignmentInputFiles(inputs)))
-	defer debuglog.Log("AlignInputsByStarsWithMode: finished")
 	var prog AlignProgress
 	if len(progress) > 0 {
 		prog = progress[0]
 	}
+	report, err := AlignInputsByStarsReport(inputs, numRefs, mode, searchRadiusArcsec, AlignOptions{Progress: prog, ByExposure: true})
+	return report.Results, err
+}
+
+// AlignInputsByStarsReport aligns every input to the reference(s) and also
+// returns the Roman WFI exposure coverage.
+func AlignInputsByStarsReport(inputs []Input, numRefs int, mode AlignmentMode, searchRadiusArcsec float64, opts AlignOptions) (AlignReport, error) {
+	var coverage []RomanExposureCoverage
+	results, err := alignInputsByStars(inputs, numRefs, mode, searchRadiusArcsec, opts, &coverage)
+	return AlignReport{Results: results, Coverage: coverage}, err
+}
+
+func alignInputsByStars(inputs []Input, numRefs int, mode AlignmentMode, searchRadiusArcsec float64, opts AlignOptions, coverage *[]RomanExposureCoverage) ([]StarAlignmentResult, error) {
+	debuglog.Log(fmt.Sprintf("AlignInputsByStarsWithMode: starting files=[%s]", alignmentInputFiles(inputs)))
+	defer debuglog.Log("AlignInputsByStarsWithMode: finished")
+	prog := opts.Progress
 	if len(inputs) == 0 {
 		return nil, fmt.Errorf("no FITS inputs selected")
 	}
@@ -1559,6 +1923,12 @@ func AlignInputsByStarsWithMode(inputs []Input, numRefs int, mode AlignmentMode,
 			lastErr[i] = e.Error()
 		}
 	}
+	romanGroups, isRomanList := romanExposureGroups(inputs)
+	if isRomanList {
+		for _, g := range romanGroups {
+			*coverage = append(*coverage, g.coverage(func(i int) bool { return loadErrs.at(i) != nil }))
+		}
+	}
 	catalogs := candidateCatalogs
 	if isTweakReg {
 		// Keep target consensus selection unchanged. For an external multi-tile
@@ -1647,10 +2017,15 @@ func AlignInputsByStarsWithMode(inputs []Input, numRefs int, mode AlignmentMode,
 	// composed back to inputs[0] pixel space.
 	type alignOneResult struct {
 		i          int
+		ref        int
 		refinement processing.AffineTransform
 		stats      processing.AlignStats
 		errMsg     string
 		ok         bool
+		// provisional marks a fit that only passed on the raw-catalog retry.
+		// It is held back until the chain fallback has had a chance to align
+		// the frame against a well-corroborated neighbour.
+		provisional bool
 	}
 
 	alignOneToRef := func(i int) alignOneResult {
@@ -1735,6 +2110,7 @@ func AlignInputsByStarsWithMode(inputs []Input, numRefs int, mode AlignmentMode,
 					inputs[i].OffsetX, inputs[i].OffsetY,
 				)
 			}
+			rawRetry := false
 			if err != nil && isTweakReg {
 				// Consensus can discard real but weakly corroborated stars. Retry the
 				// same target/reference footprint with the complete candidate catalog,
@@ -1768,6 +2144,7 @@ func AlignInputsByStarsWithMode(inputs []Input, numRefs int, mode AlignmentMode,
 					}
 					if fallbackErr == nil {
 						refinement, stats, err = fallbackRefinement, fallbackStats, nil
+						rawRetry = true
 						debuglog.Log(fmt.Sprintf("AlignInputsByStarsWithMode: direct fallback success source=%s reference=%s matched=%d support=%d rms=%.3f", InputKey(inputs[i]), InputKey(rc.input), stats.MatchedStars, stats.GlobalInliers, stats.RMS))
 					} else {
 						err = fmt.Errorf("%v; raw catalog retry: %v", err, fallbackErr)
@@ -1786,7 +2163,7 @@ func AlignInputsByStarsWithMode(inputs []Input, numRefs int, mode AlignmentMode,
 					processing.ComposeAffineTransforms(refinement, rc.w0toR))
 			}
 			debuglog.Log(fmt.Sprintf("AlignInputsByStarsWithMode: direct-aligned source=%s reference=%s matched=%d support=%d rms=%.3f max=%.3f transform=[%.8f %.8f %.3f; %.8f %.8f %.3f]", InputKey(inputs[i]), InputKey(rc.input), stats.MatchedStars, stats.GlobalInliers, stats.RMS, stats.MaxError, refinement.A, refinement.B, refinement.C, refinement.D, refinement.E, refinement.F))
-			return alignOneResult{i: i, refinement: refinement, stats: stats, ok: true}
+			return alignOneResult{i: i, ref: r, refinement: refinement, stats: stats, ok: true, provisional: rawRetry}
 		}
 		return alignOneResult{i: i, errMsg: strings.Join(attemptErrors, "; ")}
 	}
@@ -1864,10 +2241,35 @@ func AlignInputsByStarsWithMode(inputs []Input, numRefs int, mode AlignmentMode,
 		chainSearchRadiusPx = searchRadiusArcsec / ps
 	}
 
+	// --- Roman exposure groups: each exposure's detectors are fitted as one
+	// unit from their pooled stars. Members of a group that cannot be fitted
+	// fall through to the per-frame passes below.
+	var groupAligner *romanGroupAligner
+	if isTweakReg && opts.ByExposure && isRomanList {
+		groupAligner = newRomanGroupAligner(inputs, romanGroups, numRefs)
+		groupAligner.catalogs, groupAligner.candidateCatalogs = catalogs, candidateCatalogs
+		groupAligner.results, groupAligner.aligned, groupAligner.lastErr = results, aligned, lastErr
+		groupAligner.fitgeom, groupAligner.radiusPx = fitgeom, chainSearchRadiusPx
+		groupAligner.skip = func(i int) bool { return inputs[i].Excluded || loadErrs.at(i) != nil }
+		groupAligner.project = projectCatalog
+		groupAligner.markFixedGroups()
+		if err := groupAligner.directPass(prog); err != nil {
+			return nil, err
+		}
+		if err := groupAligner.chainPass(prog); err != nil {
+			return nil, err
+		}
+	}
+
 	// --- Primary pass: align every non-reference frame directly to a designated
 	// reference, concurrently. alignOneToRef tries all references internally, and
 	// results are stored by index, so goroutine completion order cannot affect the
 	// outcome.
+	// provisional holds direct fits that only passed on the raw-catalog retry
+	// (a sparse, unconsolidated catalog, where a few false matches can satisfy
+	// every gate). A chain fit against an aligned neighbour, which sees far more
+	// common stars, wins; the provisional fit is used only if the chain finds none.
+	provisional := map[int]StarAlignmentResult{}
 	var toAlign []int
 	for _, i := range ordered {
 		if !aligned[i] && !inputs[i].Excluded && loadErrs.at(i) == nil {
@@ -1904,7 +2306,7 @@ func AlignInputsByStarsWithMode(inputs []Input, numRefs int, mode AlignmentMode,
 				prog.report(done, len(toAlign))
 			}
 			if r.ok {
-				results[r.i] = StarAlignmentResult{
+				res := StarAlignmentResult{
 					OffsetX:             inputs[r.i].OffsetX,
 					OffsetY:             inputs[r.i].OffsetY,
 					ManualTransform:     r.refinement,
@@ -1918,8 +2320,16 @@ func AlignInputsByStarsWithMode(inputs []Input, numRefs int, mode AlignmentMode,
 					AcceptedStars: r.stats.AcceptedStars, RejectedStars: r.stats.RejectedStars, RANSACInlierPercent: r.stats.RANSACInlierPercent, FinalSupport: r.stats.FinalSupport, FinalSupportPercent: r.stats.FinalSupportPercent,
 					XRMS: r.stats.XRMS, YRMS: r.stats.YRMS, RadialRMS: r.stats.RadialRMS, Residuals: r.stats.Residuals,
 					RScaleTransform: r.stats.RScaleTransform, RScaleRMS: r.stats.RScaleRMS, RScaleMaxError: r.stats.RScaleMaxError, Warnings: r.stats.Warnings,
+					AlignedVia: AlignedViaDirect, ProvisionalRetry: r.provisional, BaseIndex: r.ref,
 				}
-				aligned[r.i] = true
+				if r.provisional {
+					provisional[r.i] = res
+					lastErr[r.i] = "raw-catalog retry fit held until chain fallback"
+					debuglog.Log(fmt.Sprintf("AlignInputsByStarsWithMode: direct fit for source=%s is provisional (raw-catalog retry); trying chain fallback first", InputKey(inputs[r.i])))
+				} else {
+					results[r.i] = res
+					aligned[r.i] = true
+				}
 			} else {
 				lastErr[r.i] = r.errMsg
 			}
@@ -2032,6 +2442,7 @@ func AlignInputsByStarsWithMode(inputs []Input, numRefs int, mode AlignmentMode,
 					AcceptedStars: bestStats.AcceptedStars, RejectedStars: bestStats.RejectedStars, RANSACInlierPercent: bestStats.RANSACInlierPercent, FinalSupport: bestStats.FinalSupport, FinalSupportPercent: bestStats.FinalSupportPercent,
 					XRMS: bestStats.XRMS, YRMS: bestStats.YRMS, RadialRMS: bestStats.RadialRMS, Residuals: bestStats.Residuals,
 					RScaleTransform: bestStats.RScaleTransform, RScaleRMS: bestStats.RScaleRMS, RScaleMaxError: bestStats.RScaleMaxError, Warnings: bestStats.Warnings,
+					AlignedVia: AlignedViaChain, BaseIndex: bestJ,
 				}
 				aligned[i] = true
 				progressed = true
@@ -2039,6 +2450,11 @@ func AlignInputsByStarsWithMode(inputs []Input, numRefs int, mode AlignmentMode,
 			} else if attemptedCandidates > 0 {
 				debuglog.Log(fmt.Sprintf("AlignInputsByStarsWithMode: chain unresolved source=%s attempted-candidates=%d last-error=%s", InputKey(inputs[i]), attemptedCandidates, lastErr[i]))
 			}
+		}
+		if !progressed {
+			// The chain is exhausted. Accept the held raw-retry fits it could
+			// not replace, then let them seed one more chain pass.
+			progressed = resolveProvisionalFits(inputs, ordered, provisional, aligned, results, lastErr)
 		}
 	}
 
@@ -2050,46 +2466,98 @@ func AlignInputsByStarsWithMode(inputs []Input, numRefs int, mode AlignmentMode,
 	// chips inherit the adjusted solution rather than being adjusted independently.
 	// The adjustment is applied only when it strictly reduces the global residual,
 	// so it can never make an alignment worse.
+	//
+	// A Roman exposure aligned as one unit is held as one fixed unit here (see
+	// romanGroupAligner.bundleUnits); it anchors per-detector fallback frames.
 	{
-		cats := make([][]processing.Star, len(inputs))
-		fixed := make([]bool, len(inputs))
+		// unit maps each input to its bundle unit; without groups every input
+		// is its own unit, which is exactly the per-frame adjustment.
+		unit := make([]int, len(inputs))
+		for i := range unit {
+			unit[i] = i
+		}
+		var held []bool
+		if groupAligner != nil {
+			unit, held = groupAligner.bundleUnits()
+		}
+		nUnits := 0
+		for _, u := range unit {
+			if u+1 > nUnits {
+				nUnits = u + 1
+			}
+		}
+		members := make([][]int, nUnits)
+		for i, u := range unit {
+			members[u] = append(members[u], i)
+		}
+		cats := make([][]processing.Star, nUnits)
+		fixed := make([]bool, nUnits)
 		anyAdjustable := false
-		for i := range inputs {
-			if inputs[i].Excluded || !aligned[i] {
-				fixed[i] = true
-				continue
+		for u, ms := range members {
+			usable := false
+			for _, i := range ms {
+				if inputs[i].Excluded || !aligned[i] {
+					continue
+				}
+				c, ok := projectCorrected(i)
+				if !ok {
+					continue
+				}
+				cats[u] = append(cats[u], c...)
+				usable = true
+				// References and frames without a fitted residual are held
+				// fixed; only star-aligned non-reference frames may move.
+				if i < numRefs || !results[i].Applied || !results[i].HasManualTransform {
+					fixed[u] = true
+				}
 			}
-			if c, ok := projectCorrected(i); ok {
-				cats[i] = c
-			} else {
-				fixed[i] = true
-				continue
+			if !usable || (held != nil && held[u]) {
+				fixed[u] = true
 			}
-			// References and frames without a fitted residual are held fixed; only
-			// star-aligned non-reference frames may move.
-			if i < numRefs || !results[i].Applied || !results[i].HasManualTransform {
-				fixed[i] = true
-			} else {
+			if !fixed[u] {
 				anyAdjustable = true
 			}
 		}
 		if anyAdjustable {
-			mayOverlap := func(a, b int) bool {
+			frameOverlap := func(a, b int) bool {
 				return inputs[a].Path != inputs[b].Path && framesMayOverlap(inputs[a], inputs[b])
+			}
+			mayOverlap := func(a, b int) bool {
+				for _, i := range members[a] {
+					for _, j := range members[b] {
+						if frameOverlap(i, j) {
+							return true
+						}
+					}
+				}
+				return false
 			}
 			if updates, ok := processing.GlobalBundleAdjust(cats, fixed, mayOverlap, fitgeom, refW, refH, 5); ok {
 				adjusted := 0
-				for i := range updates {
-					if fixed[i] || updates[i] == processing.IdentityTransform() {
+				for u := range updates {
+					if fixed[u] || updates[u] == processing.IdentityTransform() {
 						continue
 					}
-					results[i].ManualTransform = processing.ComposeAffineTransforms(updates[i], results[i].ManualTransform)
-					final := results[i].ManualTransform
-					debuglog.Log(fmt.Sprintf("AlignInputsByStarsWithMode: bundle update source=%s update=[%.8f %.8f %.3f; %.8f %.8f %.3f] final=[%.8f %.8f %.3f; %.8f %.8f %.3f]", InputKey(inputs[i]), updates[i].A, updates[i].B, updates[i].C, updates[i].D, updates[i].E, updates[i].F, final.A, final.B, final.C, final.D, final.E, final.F))
-					adjusted++
+					for _, i := range members[u] {
+						if inputs[i].Excluded || !aligned[i] {
+							continue
+						}
+						results[i].ManualTransform = processing.ComposeAffineTransforms(updates[u], results[i].ManualTransform)
+						final := results[i].ManualTransform
+						debuglog.Log(fmt.Sprintf("AlignInputsByStarsWithMode: bundle update source=%s update=[%.8f %.8f %.3f; %.8f %.8f %.3f] final=[%.8f %.8f %.3f; %.8f %.8f %.3f]", InputKey(inputs[i]), updates[u].A, updates[u].B, updates[u].C, updates[u].D, updates[u].E, updates[u].F, final.A, final.B, final.C, final.D, final.E, final.F))
+						adjusted++
+					}
 				}
 				debuglog.Log(fmt.Sprintf("AlignInputsByStarsWithMode: global bundle adjustment improved %d frame(s)", adjusted))
 			}
+		}
+	}
+
+	// Per-detector check of Roman exposures aligned as one unit: a detector
+	// whose own WCS disagrees with its exposure gets its own residual.
+	if groupAligner != nil {
+		if err := groupAligner.checkDetectors(prog); err != nil {
+			return nil, err
 		}
 	}
 
@@ -2100,6 +2568,24 @@ func AlignInputsByStarsWithMode(inputs []Input, numRefs int, mode AlignmentMode,
 		debuglog.Log(fmt.Sprintf("AlignInputsByStarsWithMode: propagated alignment to %d same-exposure sibling chip(s)", filled))
 	}
 
+	// Diagnostics reference: the reference frame's catalog, or for grouped
+	// Roman exposures the pooled reference unit, which (unlike one reference
+	// detector) covers the whole exposure footprint.
+	diagReference := func(i int, corrected []processing.Star) ([]processing.Star, bool) {
+		if len(refCaches) == 0 {
+			return nil, false
+		}
+		if groupAligner != nil {
+			if gi := groupAligner.groupIndex[i]; gi >= 0 && groupAligner.state[gi] == romanGroupFixed {
+				// A reference unit member is not fitted; keep its check result.
+				return nil, false
+			}
+			if ref, ok := groupAligner.diagnosticsReference(i, corrected); ok {
+				return ref, true
+			}
+		}
+		return refCaches[0].stars, true
+	}
 	for i := 1; i < len(inputs); i++ {
 		if inputs[i].Excluded {
 			continue
@@ -2120,9 +2606,21 @@ func AlignInputsByStarsWithMode(inputs []Input, numRefs int, mode AlignmentMode,
 			continue
 		}
 		result := results[i]
+		if m, ok := getMapper(i); ok && result.HasManualTransform {
+			w, h := inputs[i].HDU.Data.Width, inputs[i].HDU.Data.Height
+			cx, cy := m.MapPixel(float64(w)/2, float64(h)/2)
+			cx, cy = cx+result.OffsetX, cy+result.OffsetY
+			tx, ty := processing.ApplyAffineTransform(result.ManualTransform, cx, cy)
+			if !math.IsNaN(tx) && !math.IsNaN(ty) && w > 0 && h > 0 {
+				result.CenterShiftX, result.CenterShiftY, result.HasCenterShift = tx-cx, ty-cy, true
+				results[i] = result
+			}
+		}
 		// Re-evaluate after bundle adjustment using the final corrected catalogue.
-		if corrected, ok := projectCorrected(i); ok && len(refCaches) > 0 {
-			finalStats := processing.RecomputeAlignmentDiagnostics(corrected, refCaches[0].stars, processing.IdentityTransform())
+		corrected, hasCorrected := projectCorrected(i)
+		diagRef, hasDiagRef := diagReference(i, corrected)
+		if hasCorrected && hasDiagRef {
+			finalStats := processing.RecomputeAlignmentDiagnostics(corrected, diagRef, processing.IdentityTransform())
 			result.DetectedSourceStars, result.DetectedReferenceStars = finalStats.DetectedSourceStars, finalStats.DetectedReferenceStars
 			result.MatchedStars = finalStats.MatchedStars
 			// Preserve the pre-bundle solver consensus fields; finalStats contains
@@ -2454,10 +2952,21 @@ func composePlacementTransform(base processing.AffineTransform, input Input) pro
 	return placed
 }
 
+// uint32sAsInt32s views a context plane as the int32 values FITS stores,
+// without copying it: the bit patterns are the same, and a copy of every
+// context plane is several canvas-size buffers on a large mosaic.
+func uint32sAsInt32s(values []uint32) []int32 {
+	if len(values) == 0 {
+		return nil
+	}
+	return unsafe.Slice((*int32)(unsafe.Pointer(&values[0])), len(values))
+}
+
 func SaveResultFITS(path string, result *Result) error {
 	if result == nil {
 		return fmt.Errorf("no drizzle result available")
 	}
+	defer logStage("save", stageStart(), 0, 1)
 	var exts []fitsio.ImageExtension
 	if result.DiagnosticProducts {
 		if len(result.Weights) == result.Width*result.Height {
@@ -2467,17 +2976,10 @@ func SaveResultFITS(path string, result *Result) error {
 			exts = append(exts, fitsio.ImageExtension{ExtName: "NCONTRIB", Data: fitsio.ImageData{Width: result.Width, Height: result.Height, Int32Pixels: result.NContrib}})
 		}
 		if len(result.Context) == result.Width*result.Height {
-			ctx := make([]int32, len(result.Context))
-			for i, v := range result.Context {
-				ctx[i] = int32(v)
-			}
-			exts = append(exts, fitsio.ImageExtension{ExtName: "CTX", Data: fitsio.ImageData{Width: result.Width, Height: result.Height, Int32Pixels: ctx}})
+			exts = append(exts, fitsio.ImageExtension{ExtName: "CTX", Data: fitsio.ImageData{Width: result.Width, Height: result.Height, Int32Pixels: uint32sAsInt32s(result.Context)}})
 		}
 		for i, plane := range result.ContextPlanes {
-			ctx := make([]int32, len(plane))
-			for j, v := range plane {
-				ctx[j] = int32(v)
-			}
+			ctx := uint32sAsInt32s(plane)
 			cards := map[string]string{"CTXBIT": strconv.Itoa(i * 32)}
 			for bit := 0; bit < 32 && i*32+bit < len(result.ContextInputKeys); bit++ {
 				cards[fmt.Sprintf("CTXK%02d", bit)] = "'" + result.ContextInputKeys[i*32+bit] + "'"
@@ -2816,23 +3318,31 @@ func effectiveEdgeTrimForInput(p plannedInput, size int, scale float64) int {
 }
 
 // SepFrame holds a single drizzled frame in output space, normalized to flux
-// units. Uncovered pixels are marked NaN so the median-model builder can ignore
-// them without a separate coverage map.
+// per pixel, with NaN where the frame has no coverage. Image holds only the
+// pixels of Box, row-major.
 type SepFrame struct {
 	Image []float32
+	Box   outputBox
 }
 
-// drizzleSepFrame drizzles a single planned input into its own output-size
-// accumulator and returns the normalized image (NaN where uncovered). Used to
-// build per-frame images for the AstroDrizzle-style separate CR pass.
-func drizzleSepFrame(p plannedInput, pixels []float32, outW, outH int, minX, minY, scale, dropSize float64, kernel DrizzleKernel, weightingMode WeightingMode) SepFrame {
+// drizzleSepFrame drizzles a single planned input into an accumulator the size
+// of box (the part of the output canvas the frame can reach) and returns the
+// normalized image (NaN where uncovered). Used to build per-frame images for
+// the AstroDrizzle-style separate CR pass. Shifting the output origin to the
+// box corner leaves the kernels unchanged.
+func drizzleSepFrame(p plannedInput, pixels []float32, box outputBox, minX, minY, scale, dropSize float64, kernel DrizzleKernel, weightingMode WeightingMode) SepFrame {
+	if box.empty() {
+		return SepFrame{Box: box}
+	}
 	// Use out as the flux accumulator directly; weights tracks coverage.
 	// This avoids allocating a separate sums array.
-	out := make([]float32, outW*outH)
-	weights := make([]float32, outW*outH)
+	out := make([]float32, box.W*box.H)
+	weights := make([]float32, box.W*box.H)
 	// Keep the original behavior of not trimming the separate CR-model frames.
 	trimX, trimY := 0, 0
-	drizzlePlannedInput(p, out, weights, outW, outH, minX, minY, scale, dropSize, kernel, weightingMode, nil, pixels, trimX, trimY, nil)
+	drizzlePlannedInput(p, out, weights, box.W, box.H,
+		minX+float64(box.X0)/scale, minY+float64(box.Y0)/scale,
+		scale, dropSize, kernel, weightingMode, nil, pixels, trimX, trimY, nil)
 
 	for i := range out {
 		if abs32(weights[i]) <= weightEpsilon {
@@ -2841,7 +3351,7 @@ func drizzleSepFrame(p plannedInput, pixels []float32, outW, outH int, minX, min
 		}
 		out[i] /= weights[i]
 	}
-	return SepFrame{Image: out}
+	return SepFrame{Image: out, Box: box}
 }
 
 func medianSorted(vals []float32) float32 {
@@ -2873,22 +3383,107 @@ func normalizeAccumulatedImage(sums, weights []float32) {
 	}
 }
 
+// drizzlePlannedInput drizzles one frame into sums/weights. Without
+// diagnostics it splits the source rows into bands and drizzles them on all
+// CPUs when the bands can be shown not to share output pixels (see
+// drizzleParallelBandRows); otherwise it runs the serial row loop.
 func drizzlePlannedInput(p plannedInput, sums, weights []float32, width, height int, minX, minY, scale, dropSize float64, kernel DrizzleKernel, weightingMode WeightingMode, crMask BitMask, pixels []float32, trimX, trimY int, diag *drizzleDiagnostics) {
+	y0, y1 := trimY, p.input.HDU.Data.Height-trimY
+	if diag == nil {
+		if bandRows, ok := drizzleParallelBandRows(&p, y0, y1, scale, dropSize); ok {
+			// Bands alternate between two phases. Same-phase bands are separated
+			// by a whole band, which is taller than twice the kernel reach, so
+			// they never deposit into the same output pixel. The band layout does
+			// not depend on the worker count, so the result is reproducible.
+			bands := (y1 - y0) / bandRows
+			run := func(band int) {
+				lo := y0 + band*bandRows
+				hi := lo + bandRows
+				if band == bands-1 {
+					hi = y1
+				}
+				drizzlePlannedInputRows(&p, sums, weights, width, height, minX, minY, scale, dropSize, kernel, weightingMode, crMask, pixels, trimX, trimY, lo, hi, nil)
+			}
+			workers := cpuWorkers()
+			for phase := 0; phase < 2; phase++ {
+				parallelFor((bands-phase+1)/2, workers, func(i int) { run(2*i + phase) })
+			}
+			return
+		}
+	}
+	drizzlePlannedInputRows(&p, sums, weights, width, height, minX, minY, scale, dropSize, kernel, weightingMode, crMask, pixels, trimX, trimY, y0, y1, diag)
+}
+
+// drizzleBandRows is the smallest source-row band drizzled as one parallel
+// unit. It is fixed so the summation order never depends on the machine.
+const drizzleBandRows = 64
+
+// drizzleParallelBandRows decides whether source rows [y0, y1) of p can be
+// drizzled in parallel bands, and returns the band height.
+//
+// Two bands with a whole band between them deposit into disjoint output pixels
+// when the output distance across that middle band exceeds twice the kernel
+// reach. The distance is bandRows times the smallest local stretch of the
+// pixel mapping, sampled on a 5x5 grid and halved for safety. Frames that are
+// too small, whose mapping fails at a sample, or whose mapping is strongly
+// sheared (stretch ratio above 2) keep the serial loop.
+func drizzleParallelBandRows(p *plannedInput, y0, y1 int, scale, dropSize float64) (int, bool) {
+	srcW := p.input.HDU.Data.Width
+	rows := y1 - y0
+	if srcW < 2 || rows < 4*drizzleBandRows {
+		return 0, false
+	}
+	minStretch, maxStretch := math.Inf(1), 0.0
+	const samples = 5
+	for j := 0; j < samples; j++ {
+		for i := 0; i < samples; i++ {
+			x := float64(i) * float64(srcW-2) / (samples - 1)
+			y := float64(y0) + float64(j)*float64(rows-2)/(samples-1)
+			ox, oy := p.mapOutputPixel(x, y, 0, 0, scale)
+			ax, ay := p.mapOutputPixel(x+1, y, 0, 0, scale)
+			bx, by := p.mapOutputPixel(x, y+1, 0, 0, scale)
+			ux, uy, vx, vy := ax-ox, ay-oy, bx-ox, by-oy
+			// Singular values of the 2x2 Jacobian [u v].
+			q := ux*ux + uy*uy + vx*vx + vy*vy
+			det := ux*vy - uy*vx
+			disc := math.Sqrt(math.Max(q*q-4*det*det, 0))
+			lo, hi := math.Sqrt(math.Max((q-disc)/2, 0)), math.Sqrt((q+disc)/2)
+			if math.IsNaN(lo) || math.IsNaN(hi) || math.IsInf(hi, 0) {
+				return 0, false
+			}
+			minStretch, maxStretch = math.Min(minStretch, lo), math.Max(maxStretch, hi)
+		}
+	}
+	if minStretch <= 0 || maxStretch > 2*minStretch {
+		return 0, false
+	}
+	bandRows := drizzleBandRows
+	if need := int(math.Ceil(float64(2*kernelFootprintMargin(dropSize)+2) / (0.5 * minStretch))); need > bandRows {
+		bandRows = need
+	}
+	if rows < 4*bandRows {
+		return 0, false
+	}
+	return bandRows, true
+}
+
+// drizzlePlannedInputRows drizzles source rows [yStart, yEnd) of one frame.
+func drizzlePlannedInputRows(p *plannedInput, sums, weights []float32, width, height int, minX, minY, scale, dropSize float64, kernel DrizzleKernel, weightingMode WeightingMode, crMask BitMask, pixels []float32, trimX, trimY, yStart, yEnd int, diag *drizzleDiagnostics) {
 	switch kernel {
 	case KernelPoint:
-		drizzlePlannedInputPoint(&p, sums, weights, width, height, minX, minY, scale, weightingMode, crMask, pixels, trimX, trimY, diag)
+		drizzlePlannedInputPoint(p, sums, weights, width, height, minX, minY, scale, weightingMode, crMask, pixels, trimX, trimY, yStart, yEnd, diag)
 	case KernelTurbo:
-		drizzlePlannedInputTurbo(&p, sums, weights, width, height, minX, minY, scale, dropSize, weightingMode, crMask, pixels, trimX, trimY, diag)
+		drizzlePlannedInputTurbo(p, sums, weights, width, height, minX, minY, scale, dropSize, weightingMode, crMask, pixels, trimX, trimY, yStart, yEnd, diag)
 	case KernelGaussian:
-		drizzlePlannedInputGaussian(&p, sums, weights, width, height, minX, minY, scale, dropSize, weightingMode, crMask, pixels, trimX, trimY, diag)
+		drizzlePlannedInputGaussian(p, sums, weights, width, height, minX, minY, scale, dropSize, weightingMode, crMask, pixels, trimX, trimY, yStart, yEnd, diag)
 	case KernelTophat:
-		drizzlePlannedInputTophat(&p, sums, weights, width, height, minX, minY, scale, dropSize, weightingMode, crMask, pixels, trimX, trimY, diag)
+		drizzlePlannedInputTophat(p, sums, weights, width, height, minX, minY, scale, dropSize, weightingMode, crMask, pixels, trimX, trimY, yStart, yEnd, diag)
 	case KernelLanczos2:
-		drizzlePlannedInputLanczos(&p, sums, weights, width, height, minX, minY, scale, 2, weightingMode, crMask, pixels, trimX, trimY, diag)
+		drizzlePlannedInputLanczos(p, sums, weights, width, height, minX, minY, scale, 2, weightingMode, crMask, pixels, trimX, trimY, yStart, yEnd, diag)
 	case KernelLanczos3:
-		drizzlePlannedInputLanczos(&p, sums, weights, width, height, minX, minY, scale, 3, weightingMode, crMask, pixels, trimX, trimY, diag)
+		drizzlePlannedInputLanczos(p, sums, weights, width, height, minX, minY, scale, 3, weightingMode, crMask, pixels, trimX, trimY, yStart, yEnd, diag)
 	default:
-		drizzlePlannedInputSquare(&p, sums, weights, width, height, minX, minY, scale, dropSize, weightingMode, crMask, pixels, trimX, trimY, diag)
+		drizzlePlannedInputSquare(p, sums, weights, width, height, minX, minY, scale, dropSize, weightingMode, crMask, pixels, trimX, trimY, yStart, yEnd, diag)
 	}
 }
 
@@ -3062,16 +3657,18 @@ func (m *pixelModel) value(value float32) float32 {
 	return value
 }
 
-func drizzlePlannedInputPoint(p *plannedInput, sums, weights []float32, width, height int, minX, minY, scale float64, weightingMode WeightingMode, crMask BitMask, pixels []float32, trimX, trimY int, diag *drizzleDiagnostics) {
+func drizzlePlannedInputPoint(p *plannedInput, sums, weights []float32, width, height int, minX, minY, scale float64, weightingMode WeightingMode, crMask BitMask, pixels []float32, trimX, trimY, yStart, yEnd int, diag *drizzleDiagnostics) {
 	data := p.input.HDU.Data
 	pm := newPixelModel(&p.input, weightingMode)
 	const rowInterval = 200
-	for y := trimY; y < data.Height-trimY; y++ {
-		if (y-trimY)%rowInterval == 0 {
+	for y := yStart; y < yEnd; y++ {
+		if y == yStart || (y-trimY)%rowInterval == 0 {
 			if p.cancelled() {
 				return
 			}
-			debuglog.Log(fmt.Sprintf("drizzle point: row %d/%d (%s)", y, data.Height, InputKey(p.input)))
+			if (y-trimY)%rowInterval == 0 {
+				debuglog.Log(fmt.Sprintf("drizzle point: row %d/%d (%s)", y, data.Height, InputKey(p.input)))
+			}
 		}
 		row := y * data.Width
 		for x := trimX; x < data.Width-trimX; x++ {
@@ -3089,19 +3686,21 @@ func drizzlePlannedInputPoint(p *plannedInput, sums, weights []float32, width, h
 	}
 }
 
-func drizzlePlannedInputSquare(p *plannedInput, sums, weights []float32, width, height int, minX, minY, scale, dropSize float64, weightingMode WeightingMode, crMask BitMask, pixels []float32, trimX, trimY int, diag *drizzleDiagnostics) {
+func drizzlePlannedInputSquare(p *plannedInput, sums, weights []float32, width, height int, minX, minY, scale, dropSize float64, weightingMode WeightingMode, crMask BitMask, pixels []float32, trimX, trimY, yStart, yEnd int, diag *drizzleDiagnostics) {
 	data := p.input.HDU.Data
 	pm := newPixelModel(&p.input, weightingMode)
 	half := normalizedDropSize(dropSize) / 2.0
 	const rowInterval = 200
 	extremeCount := 0
 	const maxExtremeLog = 3
-	for y := trimY; y < data.Height-trimY; y++ {
-		if (y-trimY)%rowInterval == 0 {
+	for y := yStart; y < yEnd; y++ {
+		if y == yStart || (y-trimY)%rowInterval == 0 {
 			if p.cancelled() {
 				return
 			}
-			debuglog.Log(fmt.Sprintf("drizzle square: row %d/%d extreme=%d (%s)", y, data.Height, extremeCount, InputKey(p.input)))
+			if (y-trimY)%rowInterval == 0 {
+				debuglog.Log(fmt.Sprintf("drizzle square: row %d/%d extreme=%d (%s)", y, data.Height, extremeCount, InputKey(p.input)))
+			}
 		}
 		row := y * data.Width
 		for x := trimX; x < data.Width-trimX; x++ {
@@ -3132,17 +3731,19 @@ func drizzlePlannedInputSquare(p *plannedInput, sums, weights []float32, width, 
 	}
 }
 
-func drizzlePlannedInputTurbo(p *plannedInput, sums, weights []float32, width, height int, minX, minY, scale, dropSize float64, weightingMode WeightingMode, crMask BitMask, pixels []float32, trimX, trimY int, diag *drizzleDiagnostics) {
+func drizzlePlannedInputTurbo(p *plannedInput, sums, weights []float32, width, height int, minX, minY, scale, dropSize float64, weightingMode WeightingMode, crMask BitMask, pixels []float32, trimX, trimY, yStart, yEnd int, diag *drizzleDiagnostics) {
 	data := p.input.HDU.Data
 	pm := newPixelModel(&p.input, weightingMode)
 	half := normalizedDropSize(dropSize) / 2.0
 	const rowInterval = 200
-	for y := trimY; y < data.Height-trimY; y++ {
-		if (y-trimY)%rowInterval == 0 {
+	for y := yStart; y < yEnd; y++ {
+		if y == yStart || (y-trimY)%rowInterval == 0 {
 			if p.cancelled() {
 				return
 			}
-			debuglog.Log(fmt.Sprintf("drizzle turbo: row %d/%d (%s)", y, data.Height, InputKey(p.input)))
+			if (y-trimY)%rowInterval == 0 {
+				debuglog.Log(fmt.Sprintf("drizzle turbo: row %d/%d (%s)", y, data.Height, InputKey(p.input)))
+			}
 		}
 		row := y * data.Width
 		for x := trimX; x < data.Width-trimX; x++ {
@@ -3160,18 +3761,20 @@ func drizzlePlannedInputTurbo(p *plannedInput, sums, weights []float32, width, h
 	}
 }
 
-func drizzlePlannedInputGaussian(p *plannedInput, sums, weights []float32, width, height int, minX, minY, scale, dropSize float64, weightingMode WeightingMode, crMask BitMask, pixels []float32, trimX, trimY int, diag *drizzleDiagnostics) {
+func drizzlePlannedInputGaussian(p *plannedInput, sums, weights []float32, width, height int, minX, minY, scale, dropSize float64, weightingMode WeightingMode, crMask BitMask, pixels []float32, trimX, trimY, yStart, yEnd int, diag *drizzleDiagnostics) {
 	data := p.input.HDU.Data
 	pm := newPixelModel(&p.input, weightingMode)
 	sigma := normalizedDropSize(dropSize) / (2 * math.Sqrt(2*math.Log(2)))
 	params := gaussianParams{twoSigSq: 2 * sigma * sigma, radius: 3 * sigma}
 	const rowInterval = 200
-	for y := trimY; y < data.Height-trimY; y++ {
-		if (y-trimY)%rowInterval == 0 {
+	for y := yStart; y < yEnd; y++ {
+		if y == yStart || (y-trimY)%rowInterval == 0 {
 			if p.cancelled() {
 				return
 			}
-			debuglog.Log(fmt.Sprintf("drizzle gaussian: row %d/%d (%s)", y, data.Height, InputKey(p.input)))
+			if (y-trimY)%rowInterval == 0 {
+				debuglog.Log(fmt.Sprintf("drizzle gaussian: row %d/%d (%s)", y, data.Height, InputKey(p.input)))
+			}
 		}
 		row := y * data.Width
 		for x := trimX; x < data.Width-trimX; x++ {
@@ -3189,18 +3792,20 @@ func drizzlePlannedInputGaussian(p *plannedInput, sums, weights []float32, width
 	}
 }
 
-func drizzlePlannedInputTophat(p *plannedInput, sums, weights []float32, width, height int, minX, minY, scale, dropSize float64, weightingMode WeightingMode, crMask BitMask, pixels []float32, trimX, trimY int, diag *drizzleDiagnostics) {
+func drizzlePlannedInputTophat(p *plannedInput, sums, weights []float32, width, height int, minX, minY, scale, dropSize float64, weightingMode WeightingMode, crMask BitMask, pixels []float32, trimX, trimY, yStart, yEnd int, diag *drizzleDiagnostics) {
 	data := p.input.HDU.Data
 	pm := newPixelModel(&p.input, weightingMode)
 	radius := normalizedDropSize(dropSize) / 2.0
 	params := tophatParams{radius: radius, radSq: radius * radius}
 	const rowInterval = 200
-	for y := trimY; y < data.Height-trimY; y++ {
-		if (y-trimY)%rowInterval == 0 {
+	for y := yStart; y < yEnd; y++ {
+		if y == yStart || (y-trimY)%rowInterval == 0 {
 			if p.cancelled() {
 				return
 			}
-			debuglog.Log(fmt.Sprintf("drizzle tophat: row %d/%d (%s)", y, data.Height, InputKey(p.input)))
+			if (y-trimY)%rowInterval == 0 {
+				debuglog.Log(fmt.Sprintf("drizzle tophat: row %d/%d (%s)", y, data.Height, InputKey(p.input)))
+			}
 		}
 		row := y * data.Width
 		for x := trimX; x < data.Width-trimX; x++ {
@@ -3218,16 +3823,18 @@ func drizzlePlannedInputTophat(p *plannedInput, sums, weights []float32, width, 
 	}
 }
 
-func drizzlePlannedInputLanczos(p *plannedInput, sums, weights []float32, width, height int, minX, minY, scale float64, n int, weightingMode WeightingMode, crMask BitMask, pixels []float32, trimX, trimY int, diag *drizzleDiagnostics) {
+func drizzlePlannedInputLanczos(p *plannedInput, sums, weights []float32, width, height int, minX, minY, scale float64, n int, weightingMode WeightingMode, crMask BitMask, pixels []float32, trimX, trimY, yStart, yEnd int, diag *drizzleDiagnostics) {
 	data := p.input.HDU.Data
 	pm := newPixelModel(&p.input, weightingMode)
 	const rowInterval = 200
-	for y := trimY; y < data.Height-trimY; y++ {
-		if (y-trimY)%rowInterval == 0 {
+	for y := yStart; y < yEnd; y++ {
+		if y == yStart || (y-trimY)%rowInterval == 0 {
 			if p.cancelled() {
 				return
 			}
-			debuglog.Log(fmt.Sprintf("drizzle lanczos%d: row %d/%d (%s)", n, y, data.Height, InputKey(p.input)))
+			if (y-trimY)%rowInterval == 0 {
+				debuglog.Log(fmt.Sprintf("drizzle lanczos%d: row %d/%d (%s)", n, y, data.Height, InputKey(p.input)))
+			}
 		}
 		row := y * data.Width
 		for x := trimX; x < data.Width-trimX; x++ {

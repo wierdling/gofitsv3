@@ -91,11 +91,20 @@ func (ws *composeWorkspace) refreshLayerPreview(l *overlayLayer) {
 		ws.refresh()
 		return
 	}
-	data, err := buildComposeOverlayPreviewData(context.Background(), ws.imgs[l.idx])
-	if err != nil {
-		return
-	}
-	ws.applyLayerPreview(l, data)
+	// The layer preview is a full-image stretch; build it off the UI
+	// goroutine from a frozen copy of the layer's settings. A newer request
+	// for the same layer supersedes this one.
+	img := *ws.imgs[l.idx]
+	ctx, gen := l.previewGen.begin(nil)
+	go func() {
+		data, err := buildComposeOverlayPreviewData(ctx, &img)
+		fyne.Do(func() {
+			if err != nil || !l.previewGen.current(gen) || l.viewport == nil {
+				return
+			}
+			ws.applyLayerPreview(l, data)
+		})
+	}()
 	ws.refresh()
 }
 
@@ -432,18 +441,48 @@ func (ws *composeWorkspace) openOverlayLayerWindowWithPreview(l *overlayLayer, p
 	if l.idx < len(ws.imgs) && ws.imgs[l.idx] != nil {
 		applyChannelState(l.idx, channelStateFromImage(ws.imgs[l.idx]), ws.imgs, ws.layerViews(l), ws.layerControls(l))
 	}
-	colorControls := container.NewVBox(
-		canvas.NewText("Overlay", color.RGBA{R: l.settings.ColorR, G: l.settings.ColorG, B: l.settings.ColorB, A: 255}),
+	// A luminance layer has no tint and is not blended, so its colour and
+	// Highlight Protect controls are hidden and Opacity is its L contribution.
+	heading := canvas.NewText("", color.RGBA{R: l.settings.ColorR, G: l.settings.ColorG, B: l.settings.ColorB, A: 255})
+	tintControls := container.NewVBox(
 		container.NewHBox(widget.NewLabel("Color"), swatch),
 		colorSlider("Red", l.settings.ColorR, func(v uint8) { l.settings.ColorR = v }),
 		colorSlider("Green", l.settings.ColorG, func(v uint8) { l.settings.ColorG = v }),
 		colorSlider("Blue", l.settings.ColorB, func(v uint8) { l.settings.ColorB = v }),
-		container.NewBorder(nil, nil, widget.NewLabel("Opacity"), container.NewHBox(opacityValue, widget.NewLabel("%")), opacitySlider),
-		container.NewBorder(nil, nil, widget.NewLabel("Highlight protect"), container.NewHBox(protectValue, widget.NewLabel("%")), protectSlider),
+	)
+	opacityLabel := widget.NewLabel("")
+	protectRow := container.NewBorder(nil, nil, widget.NewLabel("Highlight protect"), container.NewHBox(protectValue, widget.NewLabel("%")), protectSlider)
+	roleRadio := widget.NewRadioGroup([]string{overlayRoleColourLabel, overlayRoleLuminanceLabel}, nil)
+	roleRadio.Horizontal = true
+	roleRadio.Required = true
+	roleView := layerRoleView{heading: heading, opacityLabel: opacityLabel, tint: tintControls, protect: protectRow}
+	showRole := func() { roleView.show(l) }
+	roleRadio.Selected = overlayRoleLabel(l.settings.Role)
+	revertingRole := false
+	roleRadio.OnChanged = func(selected string) {
+		if revertingRole {
+			return
+		}
+		if err := ws.setLayerRole(l, overlayRoleFromLabel(selected), ws.refresh); err != nil {
+			revertingRole = true
+			roleRadio.SetSelected(overlayRoleLabel(l.settings.Role))
+			revertingRole = false
+			dialog.ShowInformation("Layer role", err.Error(), l.win)
+			return
+		}
+		showRole()
+	}
+	colorControls := container.NewVBox(
+		heading,
+		container.NewBorder(nil, nil, widget.NewLabel("Role"), nil, roleRadio),
+		tintControls,
+		container.NewBorder(nil, nil, opacityLabel, container.NewHBox(opacityValue, widget.NewLabel("%")), opacitySlider),
+		protectRow,
 	)
 	controls := container.NewVScroll(container.NewVBox(l.control.Content, colorControls))
 	controls.SetMinSize(fyne.NewSize(300, 200))
-	l.win = ws.app.NewWindow(l.name + " Image")
+	l.win = ws.app.NewWindow(l.windowTitle())
+	showRole()
 	shield := newTapShield()
 	l.win.SetContent(container.NewStack(container.NewBorder(nil, nil, controls, nil, l.viewport.container), shield))
 	l.win.Resize(fyne.NewSize(900, 600))
@@ -522,7 +561,17 @@ func (ws *composeWorkspace) createOverlayLayer(settings models.OrangeLayerState)
 	return ws.createOverlayLayerAt(idx, settings), true
 }
 
-func (ws *composeWorkspace) addColoredLayer() {
+func (ws *composeWorkspace) addColoredLayer() { ws.addLayer("") }
+
+// addLuminanceLayer adds a layer that supplies the composite's luminance.
+func (ws *composeWorkspace) addLuminanceLayer() { ws.addLayer(models.OverlayRoleLuminance) }
+
+// addLayer loads a FITS image into a new layer with the given role.
+func (ws *composeWorkspace) addLayer(role string) {
+	if err := ws.layerRoleBlocked(nil, role); err != nil {
+		dialog.ShowInformation("Layer role", err.Error(), ws.win)
+		return
+	}
 	showSingleFITSOpenDialog(ws.app, ws.win, func(path string) {
 		job := startUIJob(&ws.modalJobs, "Loading Layer Image", "Reading FITS data...", ws.win)
 		diskLoad := ws.largeMode
@@ -560,12 +609,23 @@ func (ws *composeWorkspace) addColoredLayer() {
 					dropped()
 					return
 				}
-				l, ok := ws.createOverlayLayer(defaultOverlayLayerSettings(len(ws.overlayLayers)))
+				// The role is checked again here: another luminance layer may
+				// have been added while this file was loading.
+				if err := ws.layerRoleBlocked(nil, role); err != nil {
+					if diskLoad {
+						ws.cleanupLargeArtifactIfCurrent(artifact)
+					}
+					dialog.ShowInformation("Layer role", err.Error(), ws.win)
+					return
+				}
+				settings := defaultOverlayLayerSettings(len(ws.overlayLayers))
+				settings.Role = role
+				l, ok := ws.createOverlayLayer(settings)
 				if !ok {
 					if diskLoad {
 						ws.cleanupLargeArtifactIfCurrent(artifact)
 					}
-					dialog.ShowInformation("Layer limit", fmt.Sprintf("A maximum of %d colored layers is supported.", maxOverlayLayers), ws.win)
+					dialog.ShowInformation("Layer limit", fmt.Sprintf("A maximum of %d layers is supported.", maxOverlayLayers), ws.win)
 					return
 				}
 				ws.imgs[l.idx] = img
@@ -611,7 +671,8 @@ func (ws *composeWorkspace) gatherLegendEntries() []legendEntry {
 		}
 	}
 	for _, l := range ws.overlayLayers {
-		if l == nil || l.win == nil {
+		// A luminance layer contributes no colour, so it has no legend row.
+		if l == nil || l.win == nil || l.settings.IsLuminance() {
 			continue
 		}
 		path, filter := "", ""

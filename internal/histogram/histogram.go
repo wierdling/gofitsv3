@@ -1,6 +1,10 @@
 package histogram
 
-import "math"
+import (
+	"math"
+
+	"gofitsv3/internal/parallel"
+)
 
 type Stats struct {
 	Min   float64
@@ -11,67 +15,100 @@ type Stats struct {
 	Hist  [256]int
 }
 
+// Compute returns the statistics and a 256-bin histogram of the finite
+// pixels. Large inputs are processed in parallel over fixed-size chunks whose
+// partial sums are combined in chunk order, so the result does not depend on
+// the number of CPUs.
 func Compute(pixels []float32) Stats {
 	var s Stats
 	if len(pixels) == 0 {
 		return s
 	}
 
-	var sum float64
-	var validCount int
-	initialized := false
+	type partial struct {
+		min, max, sum float64
+		count         int
+	}
+	parts := make([]partial, parallel.NumChunks(len(pixels)))
+	parallel.Chunks(len(pixels), func(chunk, start, end int) {
+		var p partial
+		for _, v := range pixels[start:end] {
+			fv := float64(v)
+			if math.IsNaN(fv) || math.IsInf(fv, 0) {
+				continue
+			}
+			if p.count == 0 {
+				p.min, p.max = fv, fv
+			} else {
+				if fv < p.min {
+					p.min = fv
+				}
+				if fv > p.max {
+					p.max = fv
+				}
+			}
+			p.sum += fv
+			p.count++
+		}
+		parts[chunk] = p
+	})
 
-	for _, v := range pixels {
-		fv := float64(v)
-		if math.IsNaN(fv) || math.IsInf(fv, 0) {
+	var sum float64
+	for _, p := range parts {
+		if p.count == 0 {
 			continue
 		}
-		if !initialized {
-			s.Min = fv
-			s.Max = fv
-			initialized = true
+		if s.Count == 0 {
+			s.Min, s.Max = p.min, p.max
 		} else {
-			if fv < s.Min {
-				s.Min = fv
-			}
-			if fv > s.Max {
-				s.Max = fv
-			}
+			s.Min = math.Min(s.Min, p.min)
+			s.Max = math.Max(s.Max, p.max)
 		}
-		sum += fv
-		validCount++
+		sum += p.sum
+		s.Count += p.count
 	}
-
-	s.Count = validCount
-	if validCount == 0 {
+	if s.Count == 0 {
 		return s
 	}
+	s.Mean = sum / float64(s.Count)
 
-	s.Mean = sum / float64(validCount)
-
-	var variance float64
+	type binned struct {
+		variance float64
+		hist     [256]int
+	}
+	bins := make([]binned, len(parts))
 	rangeVal := s.Max - s.Min
-	for _, v := range pixels {
-		fv := float64(v)
-		if math.IsNaN(fv) || math.IsInf(fv, 0) {
-			continue
+	parallel.Chunks(len(pixels), func(chunk, start, end int) {
+		b := &bins[chunk]
+		for _, v := range pixels[start:end] {
+			fv := float64(v)
+			if math.IsNaN(fv) || math.IsInf(fv, 0) {
+				continue
+			}
+			diff := fv - s.Mean
+			b.variance += diff * diff
+			idx := 0
+			if rangeVal > 0 {
+				norm := (fv - s.Min) / rangeVal
+				idx = int(norm * 255.0)
+			}
+			if idx < 0 {
+				idx = 0
+			} else if idx > 255 {
+				idx = 255
+			}
+			b.hist[idx]++
 		}
-		diff := fv - s.Mean
-		variance += diff * diff
-		idx := 0
-		if rangeVal > 0 {
-			norm := (fv - s.Min) / rangeVal
-			idx = int(norm * 255.0)
+	})
+	var variance float64
+	for i := range bins {
+		variance += bins[i].variance
+		for j, c := range bins[i].hist {
+			s.Hist[j] += c
 		}
-		if idx < 0 {
-			idx = 0
-		} else if idx > 255 {
-			idx = 255
-		}
-		s.Hist[idx]++
 	}
 
-	s.Std = math.Sqrt(variance / float64(validCount))
+	s.Std = math.Sqrt(variance / float64(s.Count))
 	return s
 }
 

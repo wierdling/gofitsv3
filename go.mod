@@ -5,7 +5,7 @@ go 1.27.1
 require (
 	fyne.io/fyne/v2 v2.7.4
 	github.com/dweymouth/fyne-tooltip v0.4.0
-	github.com/wierdling/gofiledialog v0.1.5
+	github.com/wierdling/gofiledialog v0.1.6
 	golang.org/x/image v0.46.0
 	gonum.org/v1/gonum v0.17.0
 	gopkg.in/yaml.v3 v3.0.1

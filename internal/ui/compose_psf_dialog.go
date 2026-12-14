@@ -10,13 +10,14 @@ import (
 	"strconv"
 	"sync"
 
+	"gofitsv3/internal/models"
+	"gofitsv3/internal/processing"
+
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/widget"
-	"gofitsv3/internal/models"
-	"gofitsv3/internal/processing"
 )
 
 // showComposePSFDialog measures all loaded RGB channels and optionally applies
@@ -171,10 +172,7 @@ func showComposeLRGBDialog(win fyne.Window, settings *models.LRGBSettings, refre
 	rSource.SetChecked(weights[0] != 0)
 	gSource.SetChecked(weights[1] != 0)
 	bSource.SetChecked(weights[2] != 0)
-	path := widget.NewEntry()
-	path.SetText(settings.DedicatedLPath)
-	path.SetPlaceHolder("Optional dedicated L input path")
-	content := container.NewVBox(enabled, container.NewGridWithColumns(2, widget.NewLabel("L contribution (0–1)"), weight, widget.NewLabel("Chrominance smoothing"), smooth), widget.NewLabel("Synthetic luminance sources"), container.NewHBox(bSource, gSource, rSource), widget.NewLabel("Synthetic luminance uses the selected RGB filters; a dedicated L path is reserved for a loaded L channel."), path)
+	content := container.NewVBox(enabled, container.NewGridWithColumns(2, widget.NewLabel("L contribution (0–1)"), weight, widget.NewLabel("Chrominance smoothing"), smooth), widget.NewLabel("Synthetic luminance sources"), container.NewHBox(bSource, gSource, rSource), widget.NewLabel("Synthetic luminance uses the selected RGB filters. A luminance layer (Compose > Add Luminance Layer...) replaces it and uses its own L contribution; chrominance smoothing applies to both."))
 	d := dialog.NewCustomConfirm("LRGB Combination", "Apply", "Cancel", content, func(ok bool) {
 		if !ok {
 			return
@@ -217,7 +215,7 @@ func showComposeLRGBDialog(win fyne.Window, settings *models.LRGBSettings, refre
 		if settingsMu != nil {
 			settingsMu.Lock()
 		}
-		*settings = models.LRGBSettings{Enabled: enabled.Checked, LuminanceWeight: w, ChrominanceSmoothing: s, DedicatedLPath: path.Text, SyntheticWeights: selected}
+		*settings = models.LRGBSettings{Enabled: enabled.Checked, LuminanceWeight: w, ChrominanceSmoothing: s, SyntheticWeights: selected}
 		if settingsMu != nil {
 			settingsMu.Unlock()
 		}

@@ -32,6 +32,7 @@ func drizzleOptionsFromSettings(s models.DrizzleSettings, sky models.SkysubSetti
 		FinalKernel:           mosaic.DrizzleKernel(s.FinalKernel),
 		WeightingMode:         weightingMode,
 		SurfaceBrightnessNorm: s.SurfaceBrightnessNorm,
+		FillSaturatedCores:    s.FillSaturatedCores,
 		CRSeedSNR:             s.CRSeedSNR,
 		CRDerivScale:          s.CRDerivScale,
 		DebugOutputDir:        debugDir,
@@ -58,11 +59,15 @@ func (ws *mosaicWorkspace) autoAlignToReferenceBaseline() {
 	mode := mosaic.AlignmentMode(ws.state.alignmentSettings.AlignmentMode)
 	searchRadius := ws.state.alignmentSettings.SearchRadiusArcsec
 	debuglog.Log(fmt.Sprintf("buildDrizzlePreview: reference baseline set, auto-running AlignInputsByStarsWithMode against baseline only (mode=%d, searchRadius=%.2f)", int(mode), searchRadius))
-	results, err := mosaic.AlignInputsByStarsWithMode(alignInputs, ws.alignmentNumRefs(), mode, searchRadius)
+	report, err := mosaic.AlignInputsByStarsReport(alignInputs, ws.alignmentNumRefs(), mode, searchRadius, mosaic.AlignOptions{
+		ByExposure: !ws.state.alignmentSettings.AlignRomanDetectorsSeparately,
+	})
 	if err != nil {
 		debuglog.Log(fmt.Sprintf("buildDrizzlePreview: auto reference star alignment failed: %v", err))
 		return
 	}
+	results := report.Results
+	logRomanCoverage("buildDrizzlePreview", mosaic.FormatRomanExposureCoverage(mosaic.RomanCoverageForState(ws.state.inputs, report.Coverage)))
 
 	applied := 0
 	failed := 0
@@ -88,6 +93,48 @@ func (ws *mosaicWorkspace) autoAlignToReferenceBaseline() {
 		debuglog.Log(fmt.Sprintf("buildDrizzlePreview: auto reference star alignment applied to %s (x=%.2f, y=%.2f, affine=%v)", mosaic.InputLabel(ws.state.inputs[si]), results[ri].OffsetX, results[ri].OffsetY, results[ri].HasManualTransform))
 	}
 	debuglog.Log(fmt.Sprintf("buildDrizzlePreview: auto reference star alignment summary applied=%d failed=%d", applied, failed))
+}
+
+// largeCanvasMessage is the confirmation text for an output canvas that fits
+// in memory but is unusually large.
+func largeCanvasMessage(info mosaic.CanvasSizeInfo) string {
+	const gb = 1 << 30
+	msg := fmt.Sprintf("The mosaic will be %d x %d pixels (%.0f megapixels).\nIts output buffers need about %.1f GB of memory",
+		info.Width, info.Height, float64(info.Pixels)/1e6, float64(info.OutputBytes)/gb)
+	if info.SystemBytes > 0 {
+		msg += fmt.Sprintf("; this system has %.0f GB", float64(info.SystemBytes)/gb)
+	}
+	return msg + ".\n\nA canvas this large can also mean a misaligned or badly-WCS'd input frame.\n\nBuild it anyway?"
+}
+
+// confirmLargeCanvas returns the mosaic.Options.ConfirmLargeCanvas callback:
+// it shows a confirm dialog and blocks the build goroutine until the user
+// answers or the build is cancelled.
+func (ws *mosaicWorkspace) confirmLargeCanvas(ctx context.Context) func(mosaic.CanvasSizeInfo) bool {
+	return func(info mosaic.CanvasSizeInfo) bool {
+		answer := make(chan bool, 1)
+		var confirm *dialog.ConfirmDialog
+		fyne.Do(func() {
+			confirm = dialog.NewConfirm("Large mosaic", largeCanvasMessage(info), func(ok bool) {
+				select {
+				case answer <- ok:
+				default:
+				}
+			}, ws.win)
+			confirm.Show()
+		})
+		select {
+		case ok := <-answer:
+			return ok
+		case <-ctx.Done():
+			fyne.Do(func() {
+				if confirm != nil {
+					confirm.Hide()
+				}
+			})
+			return false
+		}
+	}
 }
 
 // buildDrizzlePreview runs a drizzle build and updates the preview UI.
@@ -131,6 +178,11 @@ func (ws *mosaicWorkspace) buildDrizzlePreview() {
 	var previewFilter, previewDir string
 	var previewDestinationOK bool
 	fyne.DoAndWait(func() {
+		// Release the previous mosaic, its preview and any input pixels left
+		// by alignment before the new build allocates its canvas. A cancelled
+		// or failed build therefore leaves the preview empty.
+		ws.resetPreview()
+		ws.releaseInputPixels()
 		s = ws.state.drizzleSettings
 		buildSkysubSettings = ws.state.skysubSettings
 		debugDir, projectPath = s.DebugOutputDir, ws.currentProjectPath
@@ -163,7 +215,11 @@ func (ws *mosaicWorkspace) buildDrizzlePreview() {
 	buildSkysubSettings = resolveSkysubSettingsForProject(buildSkysubSettings, projectPath)
 	options := drizzleOptionsFromSettings(s, buildSkysubSettings, debugDir, pt.progress, buildCtx)
 	options.Skysub = skysubOptionsFromSettings(buildSkysubSettings)
+	options.ConfirmLargeCanvas = ws.confirmLargeCanvas(buildCtx)
+	mosaic.ReleaseMemory()
+	mosaic.LogMemory("workspace: before Build")
 	result, err := mosaic.Build(buildInputs, options)
+	mosaic.LogMemory("workspace: Build returned")
 
 	pt.hide()
 
@@ -191,6 +247,7 @@ func (ws *mosaicWorkspace) buildDrizzlePreview() {
 	previewImg := buildMosaicPreviewImageWithLevels(result, black, white, bg, peak, scaledPeak, mode, mtf)
 	debuglog.Log("buildDrizzlePreview: histogram.Compute (off main thread)")
 	stats := histogram.Compute(result.Pixels)
+	mosaic.LogMemory("workspace: preview built")
 
 	debuglog.Log("buildDrizzlePreview: submitting UI update to main thread")
 	queued = true
@@ -214,6 +271,9 @@ func (ws *mosaicWorkspace) buildDrizzlePreview() {
 		debuglog.Log("buildDrizzlePreview: UI update start (on main thread)")
 		ws.state.statuses = result.Inputs
 		ws.saveBtn.Enable()
+		if ws.savePNGBtn != nil {
+			ws.savePNGBtn.Enable()
+		}
 		ws.sendToExamineBtn.Enable()
 		debuglog.Log("buildDrizzlePreview: rebuildOffsetControls")
 		ws.rebuildOffsetControls()
@@ -228,6 +288,7 @@ func (ws *mosaicWorkspace) buildDrizzlePreview() {
 		debuglog.Log("buildDrizzlePreview: updateZoom")
 		ws.updateZoom()
 		debuglog.Log("buildDrizzlePreview: UI update done")
+		mosaic.LogMemory("workspace: preview shown")
 	})
 
 	if savePreview {
@@ -244,6 +305,7 @@ func (ws *mosaicWorkspace) buildDrizzlePreview() {
 			return
 		}
 		debuglog.Log("buildDrizzlePreview: preview FITS saved")
+		mosaic.ReleaseMemory()
 		fyne.Do(func() {
 			ws.state.resultName = filepath.Base(previewPath)
 			ws.statsLabel.SetText(mosaicStatsText(ws.state.resultName, stats.Mean, stats.Std, result.Width, result.Height))

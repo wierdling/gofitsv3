@@ -258,7 +258,10 @@ type PSFSettings struct {
 
 // LRGBSettings stores the optional luminance recipe used by Compose.
 type LRGBSettings struct {
-	Enabled              bool         `json:"enabled,omitempty"`
+	Enabled bool `json:"enabled,omitempty"`
+	// DedicatedLPath and DedicatedLState are read from projects saved before
+	// luminance layers existed and migrated to a luminance layer on load; they
+	// are no longer written.
 	DedicatedLPath       string       `json:"dedicatedLPath,omitempty"`
 	DedicatedLState      ChannelState `json:"dedicatedLState,omitempty"`
 	SyntheticWeights     [3]float64   `json:"syntheticWeights,omitempty"`
@@ -279,6 +282,18 @@ type OrangeLayerState struct {
 	// screen blend (soft, never clips), k=0 is pure additive (max detail, may
 	// clip). Lower values keep more overlay detail in bright regions.
 	HighlightProtect float64 `json:"highlightProtect,omitempty"`
+	// Role is empty for a tinted colour layer or OverlayRoleLuminance for a
+	// layer that supplies the composite's luminance. A luminance layer is never
+	// tinted, blended or mixed as a weighted source.
+	Role string `json:"role,omitempty"`
+}
+
+// OverlayRoleLuminance is the OrangeLayerState.Role of a luminance layer.
+const OverlayRoleLuminance = "luminance"
+
+// IsLuminance reports whether the layer supplies luminance instead of colour.
+func (s OrangeLayerState) IsLuminance() bool {
+	return s.Role == OverlayRoleLuminance
 }
 
 // DrizzleSettings holds the mosaic.Options fields that the user configures
@@ -308,6 +323,10 @@ type DrizzleSettings struct {
 	// SurfaceBrightnessNorm normalizes mixed-scale chips by their mapped pixel
 	// area before drizzle. Useful for WFPC2 PC+WF mosaics.
 	SurfaceBrightnessNorm bool `json:"surfaceBrightnessNorm,omitempty"`
+	// FillSaturatedCores fills fully saturated pixels of ASDF inputs (Roman WFI,
+	// JWST) with the brightest valid pixel next to each core instead of leaving
+	// holes.
+	FillSaturatedCores bool `json:"fillSaturatedCores,omitempty"`
 	// CRSeedSNR and CRDerivScale control the drizzle-style CR detection thresholds.
 	// CRSeedSNR is the signal-to-noise ratio threshold for seeding a CR candidate.
 	// CRDerivScale scales the derivative (sharpness) term in the rejection test.
@@ -325,6 +344,10 @@ type AlignmentSettings struct {
 	SearchRadiusArcsec float64 `json:"searchRadiusArcsec"`
 	NumRefs            int     `json:"numRefs"`
 	DebugAlignment     bool    `json:"debugAlignment"`
+	// AlignRomanDetectorsSeparately turns off exposure-group alignment, in
+	// which each Roman WFI exposure's detectors are fitted as one unit. The
+	// zero value (grouping on) is the default, also for older projects.
+	AlignRomanDetectorsSeparately bool `json:"alignRomanDetectorsSeparately,omitempty"`
 }
 
 // SkysubSettings holds the AstroDrizzle-style sky-subtraction controls

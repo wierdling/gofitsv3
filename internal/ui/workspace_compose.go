@@ -28,14 +28,9 @@ var globalSelectComposeTab func()
 var globalComposeLargeCleanup func()
 var composeLargeModeActive func() bool
 
+// composeLRGBSnapshot is the LRGB Combination recipe captured for one render.
 type composeLRGBSnapshot struct {
-	settings   models.LRGBSettings
-	dedicated  *models.LoadedImage
-	generation uint64
-}
-
-func composeLRGBPublishAllowed(currentGeneration, requestedGeneration uint64, currentPath, requestedPath string) bool {
-	return currentGeneration == requestedGeneration && currentPath == requestedPath
+	settings models.LRGBSettings
 }
 
 func newComposeWorkspace(app fyne.App, win fyne.Window) (fyne.CanvasObject, []*fyne.Menu) {
@@ -197,14 +192,7 @@ func newComposeWorkspace(app fyne.App, win fyne.Window) (fyne.CanvasObject, []*f
 				dialog.ShowInformation("Build Composite first", "Build the composite before sending it to Edit.", ws.win)
 				return
 			}
-			img := ws.compositeImageForEdit()
-			if img == nil {
-				dialog.ShowInformation("Nothing to export", "Compose all three channels first.", ws.win)
-				return
-			}
-			if err := globalExportToEdit(editImageHandoff{memory: img}); err != nil {
-				dialog.ShowError(err, ws.win)
-			}
+			ws.sendCompositeToEdit("Nothing to export")
 		})
 
 	ws.measureLabel = widget.NewLabel("Measure: --")

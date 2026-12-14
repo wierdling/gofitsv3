@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -249,11 +250,42 @@ func emitHeaderCards(w *bufio.Writer, cards map[string]string, ordered []string)
 	return nil
 }
 
+// writeChunkBytes is the size of the big-endian encode buffer. Encoding in
+// fixed chunks keeps a save from allocating a second copy of the whole image,
+// which binary.Write does.
+const writeChunkBytes = 1 << 20
+
 func writeFloat32Data(w *bufio.Writer, pixels []float32) error {
-	if err := binary.Write(w, binary.BigEndian, pixels); err != nil {
-		return err
+	buf := make([]byte, min(writeChunkBytes, len(pixels)*4))
+	for len(pixels) > 0 {
+		n := min(len(pixels), len(buf)/4)
+		for i, v := range pixels[:n] {
+			binary.BigEndian.PutUint32(buf[i*4:], math.Float32bits(v))
+		}
+		if _, err := w.Write(buf[:n*4]); err != nil {
+			return err
+		}
+		pixels = pixels[n:]
 	}
-	dataBytes := len(pixels) * 4
+	return nil
+}
+
+func writeInt32Data(w *bufio.Writer, pixels []int32) error {
+	buf := make([]byte, min(writeChunkBytes, len(pixels)*4))
+	for len(pixels) > 0 {
+		n := min(len(pixels), len(buf)/4)
+		for i, v := range pixels[:n] {
+			binary.BigEndian.PutUint32(buf[i*4:], uint32(v))
+		}
+		if _, err := w.Write(buf[:n*4]); err != nil {
+			return err
+		}
+		pixels = pixels[n:]
+	}
+	return nil
+}
+
+func writeDataPadding(w *bufio.Writer, dataBytes int) error {
 	if pad := padding(dataBytes); pad > 0 {
 		_, err := w.Write(make([]byte, pad))
 		return err
@@ -266,16 +298,15 @@ func writeImageData(w *bufio.Writer, data ImageData) error {
 		if len(data.Int32Pixels) != data.Width*data.Height {
 			return fmt.Errorf("int32 pixel count %d does not match %dx%d", len(data.Int32Pixels), data.Width, data.Height)
 		}
-		if err := binary.Write(w, binary.BigEndian, data.Int32Pixels); err != nil {
+		if err := writeInt32Data(w, data.Int32Pixels); err != nil {
 			return err
 		}
-		if pad := padding(len(data.Int32Pixels) * 4); pad > 0 {
-			_, err := w.Write(make([]byte, pad))
-			return err
-		}
-		return nil
+		return writeDataPadding(w, len(data.Int32Pixels)*4)
 	}
-	return writeFloat32Data(w, data.Pixels)
+	if err := writeFloat32Data(w, data.Pixels); err != nil {
+		return err
+	}
+	return writeDataPadding(w, len(data.Pixels)*4)
 }
 
 func writeCard(w *bufio.Writer, key, value string) error {

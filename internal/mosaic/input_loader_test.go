@@ -321,9 +321,20 @@ func TestLoadFrameFromDiskMatchesFullLoad(t *testing.T) {
 				t.Fatalf("input count: metadata %d, full %d", len(meta), len(full))
 			}
 			for i := range full {
-				sci, errPix, _, derr := loadFrameFromDisk(meta[i])
+				sci, errPix, _, derr := loadFrameFromDisk(meta[i], true)
 				if derr != nil {
 					t.Fatalf("input[%d] loadFrameFromDisk error = %v", i, derr)
+				}
+				// Skipping the ERR/WHT planes must not change the science pixels.
+				sciOnly, noErr, noWht, derr := loadFrameFromDisk(meta[i], false)
+				if derr != nil {
+					t.Fatalf("input[%d] loadFrameFromDisk without aux error = %v", i, derr)
+				}
+				if noErr != nil || noWht != nil {
+					t.Fatalf("input[%d] aux planes returned although not requested", i)
+				}
+				if k, ok := eq(sciOnly, sci); !ok {
+					t.Fatalf("input[%d] SCI differs at %d when aux planes are skipped", i, k)
 				}
 				if k, ok := eq(sci, full[i].HDU.Data.Pixels); !ok {
 					t.Fatalf("input[%d] SCI mismatch at %d", i, k)
@@ -363,7 +374,7 @@ func TestJWSTDQPixelsAreExcludedNotRepaired(t *testing.T) {
 		t.Fatalf("pixel[3] = %v, want unflagged pixel unchanged", pixels[3])
 	}
 
-	result, err := Build(inputs, Options{Scale: 1, CRMethod: CRMethodNone})
+	result, err := Build(inputs, Options{KeepWeights: true, Scale: 1, CRMethod: CRMethodNone})
 	if err != nil {
 		t.Fatalf("Build error = %v", err)
 	}

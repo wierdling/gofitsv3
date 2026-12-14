@@ -10,6 +10,8 @@ import (
 
 	fynetooltip "github.com/dweymouth/fyne-tooltip"
 
+	"gofitsv3/internal/features"
+	"gofitsv3/internal/mosaic"
 	"gofitsv3/internal/version"
 )
 
@@ -38,7 +40,9 @@ func (t appTheme) Size(name fyne.ThemeSizeName) float32 {
 
 // Run starts the Fyne application.
 func Run() error {
+	mosaic.ApplyMemoryLimit()
 	a := app.NewWithID("gofitsv3")
+	features.Init(a.Preferences())
 	a.SetIcon(fyne.NewStaticResource("icon.png", iconBytes))
 	a.Settings().SetTheme(&appTheme{theme.DarkTheme()})
 

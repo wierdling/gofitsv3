@@ -1,6 +1,7 @@
 package mosaic
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"gofitsv3/internal/astroio"
 	"gofitsv3/internal/debuglog"
 	"gofitsv3/internal/fitsio"
 )
@@ -110,9 +112,12 @@ func DiscoverFilterFiles(dir string) (map[string][]FilterFile, error) {
 
 	start := time.Now()
 	debuglog.Log(fmt.Sprintf("DiscoverFilterFiles: scanning %d candidate header(s) in %s", len(paths), dir))
-	found := scanFilterHeaders(paths)
-	debuglog.Log(fmt.Sprintf("DiscoverFilterFiles: scanned %d header(s), %d readable in %s",
-		len(paths), len(found), time.Since(start).Round(time.Millisecond)))
+	found, skipped := scanFilterHeaders(paths)
+	debuglog.Log(fmt.Sprintf("DiscoverFilterFiles: scanned %d header(s), %d readable, %d skipped in %s",
+		len(paths), len(found), len(skipped), time.Since(start).Round(time.Millisecond)))
+	for _, s := range skipped {
+		debuglog.Log(fmt.Sprintf("DiscoverFilterFiles: skipped %s: %v", s.Path, s.Err))
+	}
 
 	groups := make(map[string][]FilterFile)
 	for _, f := range found {
@@ -124,25 +129,52 @@ func DiscoverFilterFiles(dir string) (map[string][]FilterFile, error) {
 		})
 	}
 	if len(groups) == 0 {
+		if len(skipped) > 0 {
+			sort.Slice(skipped, func(i, j int) bool { return skipped[i].Path < skipped[j].Path })
+			return nil, fmt.Errorf("no matching calibrated _flc/_flt/_cal files with filter headers found in %s: %d candidate file(s) could not be read; first: %s: %w",
+				dir, len(skipped), filepath.Base(skipped[0].Path), skipped[0].Err)
+		}
 		return nil, fmt.Errorf("no matching calibrated _flc/_flt/_cal FITS files with filter headers found in %s", dir)
 	}
 	return groups, nil
 }
 
+// asdfFilterHeader reads the metadata cards of an ASDF file as a header for
+// filter grouping. No pixel block is read.
+func asdfFilterHeader(path string) (fitsio.Header, error) {
+	src, err := astroio.Open(context.Background(), path)
+	if err != nil {
+		return fitsio.Header{}, err
+	}
+	meta, err := src.Metadata(context.Background())
+	if err != nil {
+		return fitsio.Header{}, err
+	}
+	return fitsio.Header{Cards: meta.Cards}, nil
+}
+
+// skippedFilterFile records a candidate whose header could not be read, so the
+// scan can report why a file is missing from the filter batch.
+type skippedFilterFile struct {
+	Path string
+	Err  error
+}
+
 // scanFilterHeaders reads the primary header of each path concurrently and
-// returns a FilterFile for every readable one. Files whose header fails to read
-// are silently skipped (as before). Order is not preserved; callers sort.
-func scanFilterHeaders(paths []string) []FilterFile {
+// returns a FilterFile for every readable one plus the unreadable candidates
+// with their errors. Order is not preserved; callers sort.
+func scanFilterHeaders(paths []string) ([]FilterFile, []skippedFilterFile) {
 	workers := runtime.NumCPU()
 	if workers > len(paths) {
 		workers = len(paths)
 	}
 	if workers < 1 {
-		return nil
+		return nil, nil
 	}
 
 	results := make([]FilterFile, len(paths))
 	ok := make([]bool, len(paths))
+	errs := make([]error, len(paths))
 	var next int64 = -1
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
@@ -157,15 +189,15 @@ func scanFilterHeaders(paths []string) []FilterFile {
 				var header fitsio.Header
 				var err error
 				if strings.EqualFold(filepath.Ext(paths[i]), ".asdf") {
-					var inputs []Input
-					inputs, err = LoadInputsMetadataFromPath(paths[i])
-					if len(inputs) > 0 {
-						header = inputs[0].PrimaryHeader
-					}
+					// Grouping needs only the metadata cards, not Mosaic
+					// admission, so files whose GWCS is Examine-only still
+					// appear and report their limitation at load time.
+					header, err = asdfFilterHeader(paths[i])
 				} else {
 					header, err = fitsio.LoadPrimaryHeader(paths[i])
 				}
 				if err != nil {
+					errs[i] = err
 					continue
 				}
 				filter := fitsio.FilterString(header)
@@ -199,12 +231,15 @@ func scanFilterHeaders(paths []string) []FilterFile {
 	wg.Wait()
 
 	found := make([]FilterFile, 0, len(paths))
+	var skipped []skippedFilterFile
 	for i := range results {
 		if ok[i] {
 			found = append(found, results[i])
+		} else if errs[i] != nil {
+			skipped = append(skipped, skippedFilterFile{Path: paths[i], Err: errs[i]})
 		}
 	}
-	return found
+	return found, skipped
 }
 
 func FilterOptions(groups map[string][]string) []string {

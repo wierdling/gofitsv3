@@ -28,9 +28,9 @@ func ApplyLRGBToRGBA(buf []byte, width, height int, cfg LRGBConfig) []byte {
 	}
 	out := append([]byte(nil), buf...)
 	for i := 0; i < pixels; i++ {
-		out[i*4] = uint8(clampLRGB(float64(planes[i])*255) + .5)
-		out[i*4+1] = uint8(clampLRGB(float64(planes[pixels+i])*255) + .5)
-		out[i*4+2] = uint8(clampLRGB(float64(planes[2*pixels+i])*255) + .5)
+		out[i*4] = lrgbByte(planes[i])
+		out[i*4+1] = lrgbByte(planes[pixels+i])
+		out[i*4+2] = lrgbByte(planes[2*pixels+i])
 	}
 	return out
 }
@@ -61,21 +61,22 @@ func ApplyDedicatedLToRGBA(buf []byte, l []float32, lw, lh, width, height int, c
 	out := append([]byte(nil), buf...)
 	n := width * height
 	for i := 0; i < n; i++ {
-		out[i*4] = uint8(clampLRGB(float64(planes[i])*255) + .5)
-		out[i*4+1] = uint8(clampLRGB(float64(planes[n+i])*255) + .5)
-		out[i*4+2] = uint8(clampLRGB(float64(planes[2*n+i])*255) + .5)
+		out[i*4] = lrgbByte(planes[i])
+		out[i*4+1] = lrgbByte(planes[n+i])
+		out[i*4+2] = lrgbByte(planes[2*n+i])
 	}
 	return out, nil
 }
 
-func clampLRGB(v float64) float64 {
-	if v < 0 {
+// lrgbByte quantises a normalized [0,1] value to a byte. NaN maps to 0.
+func lrgbByte(v float32) uint8 {
+	if !(v > 0) {
 		return 0
 	}
 	if v > 1 {
-		return 1
+		return 255
 	}
-	return v
+	return uint8(float64(v)*255 + .5)
 }
 
 // LRGBConfig controls the optional LRGB combination. Inputs and output are
@@ -95,15 +96,7 @@ func ComposeLRGB(ctx context.Context, r, g, b, l []float32, width, height int, c
 	if width <= 0 || height <= 0 || len(r) < n || len(g) < n || len(b) < n {
 		return nil, fmt.Errorf("invalid LRGB dimensions")
 	}
-	if cfg.LuminanceWeight < 0 {
-		cfg.LuminanceWeight = 0
-	}
-	if cfg.LuminanceWeight > 1 {
-		cfg.LuminanceWeight = 1
-	}
-	if cfg.SyntheticWeights == [3]float64{} {
-		cfg.SyntheticWeights = [3]float64{0.2126, 0.7152, 0.0722}
-	}
+	cfg = normalizeLRGBConfig(cfg)
 	// Synthetic luminance describes the source filters, not their display
 	// smoothing. Keep the original planes for that measurement while allowing
 	// the working planes below to provide softened chroma.
@@ -124,13 +117,56 @@ func ComposeLRGB(ctx context.Context, r, g, b, l []float32, width, height int, c
 		return nil, fmt.Errorf("dedicated luminance channel is missing")
 	}
 	out := make([]float32, 3*n)
-	for i := 0; i < n; i++ {
-		if i&4095 == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
+	for y := 0; y < height; y++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		lum := float64(lumR[i])*cfg.SyntheticWeights[0] + float64(lumG[i])*cfg.SyntheticWeights[1] + float64(lumB[i])*cfg.SyntheticWeights[2]
+		lo, hi := y*width, (y+1)*width
+		var lRow []float32
+		if cfg.UseDedicatedLuminance {
+			lRow = l[lo:hi]
+		}
+		lrgbRow(
+			[3][]float32{out[lo:hi], out[n+lo : n+hi], out[2*n+lo : 2*n+hi]},
+			[3][]float32{r[lo:hi], g[lo:hi], b[lo:hi]},
+			[3][]float32{lumR[lo:hi], lumG[lo:hi], lumB[lo:hi]},
+			lRow, cfg)
+	}
+	return out, nil
+}
+
+// normalizeLRGBConfig clamps the luminance weight to [0,1] and fills in the
+// default Rec. 709 synthetic weights. lrgbRow expects a normalized config.
+func normalizeLRGBConfig(cfg LRGBConfig) LRGBConfig {
+	if cfg.LuminanceWeight < 0 {
+		cfg.LuminanceWeight = 0
+	}
+	if cfg.LuminanceWeight > 1 {
+		cfg.LuminanceWeight = 1
+	}
+	if cfg.SyntheticWeights == [3]float64{} {
+		cfg.SyntheticWeights = [3]float64{0.2126, 0.7152, 0.0722}
+	}
+	return cfg
+}
+
+// lrgbRow applies the LRGB combination to one row; it is the kernel shared by
+// in-memory and disk-backed Compose. chroma holds the R, G, B rows that carry
+// colour (already chroma-smoothed when smoothing is on), luma the unsmoothed
+// R, G, B rows that synthetic luminance is measured from, and l the dedicated
+// luminance row, read only when cfg.UseDedicatedLuminance is set. out receives
+// R, G, B and may alias chroma. All rows have the same length. cfg must come
+// from normalizeLRGBConfig. A zero LuminanceWeight copies chroma unchanged.
+func lrgbRow(out, chroma, luma [3][]float32, l []float32, cfg LRGBConfig) {
+	r, g, b := chroma[0], chroma[1], chroma[2]
+	if cfg.LuminanceWeight == 0 {
+		copy(out[0], r)
+		copy(out[1], g)
+		copy(out[2], b)
+		return
+	}
+	for i := range r {
+		lum := float64(luma[0][i])*cfg.SyntheticWeights[0] + float64(luma[1][i])*cfg.SyntheticWeights[1] + float64(luma[2][i])*cfg.SyntheticWeights[2]
 		if cfg.UseDedicatedLuminance {
 			lum = float64(l[i])
 		}
@@ -149,41 +185,93 @@ func ComposeLRGB(ctx context.Context, r, g, b, l []float32, width, height int, c
 			base = 1e-6
 		}
 		factor := 1 + cfg.LuminanceWeight*(lum/base-1)
-		for c, v := range []float32{r[i], g[i], b[i]} {
-			x := float64(v) * factor
-			if x < 0 {
-				x = 0
-			}
-			if x > 1 {
-				x = 1
-			}
-			out[c*n+i] = float32(x)
-		}
+		out[0][i] = lrgbClampUnit(float64(r[i]) * factor)
+		out[1][i] = lrgbClampUnit(float64(g[i]) * factor)
+		out[2][i] = lrgbClampUnit(float64(b[i]) * factor)
 	}
-	return out, nil
 }
 
-func blurChroma(src []float32, w, h int, sigma float64) []float32 {
+func lrgbClampUnit(x float64) float32 {
+	if x < 0 {
+		x = 0
+	}
+	if x > 1 {
+		x = 1
+	}
+	return float32(x)
+}
+
+// chromaBlurKernel returns the one-dimensional Gaussian taps of the chroma
+// blur for sigma, 2r+1 values with r = round(3*sigma), or nil when the blur
+// is a no-op (r < 1).
+func chromaBlurKernel(sigma float64) []float64 {
 	r := int(sigma*3 + 0.5)
 	if r < 1 {
+		return nil
+	}
+	k := make([]float64, 2*r+1)
+	for i := range k {
+		d := float64(i - r)
+		k[i] = math.Exp(-(d * d) / (2 * sigma * sigma))
+	}
+	return k
+}
+
+// chromaBlurRow writes the horizontal pass of the chroma blur of src to dst.
+// Taps that fall outside the row are dropped and the rest renormalized.
+func chromaBlurRow(dst, src []float32, k []float64) {
+	r := len(k) / 2
+	w := len(src)
+	for x := 0; x < w; x++ {
+		var sum, norm float64
+		for i := maxInt(0, x-r); i <= minInt(w-1, x+r); i++ {
+			q := k[i-x+r]
+			sum += q * float64(src[i])
+			norm += q
+		}
+		dst[x] = float32(sum / norm)
+	}
+}
+
+// chromaBlurColumn writes the vertical pass of the chroma blur to dst. rows
+// are the horizontally blurred rows y-r..y+r that exist in the image, in
+// order, and taps their kernel values.
+func chromaBlurColumn(dst []float32, rows [][]float32, taps []float64) {
+	var norm float64
+	for _, q := range taps {
+		norm += q
+	}
+	for x := range dst {
+		var sum float64
+		for j, row := range rows {
+			sum += taps[j] * float64(row[x])
+		}
+		dst[x] = float32(sum / norm)
+	}
+}
+
+// blurChroma applies the chroma blur, a Gaussian truncated at 3 sigma and
+// renormalized at the image edges, as two separable passes. In-memory and
+// disk-backed Compose share the row functions so they smooth identically.
+func blurChroma(src []float32, w, h int, sigma float64) []float32 {
+	k := chromaBlurKernel(sigma)
+	if k == nil {
 		return src
 	}
-	out := make([]float32, len(src))
+	r := len(k) / 2
+	horizontal := make([]float32, len(src))
 	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			var sum, ws float64
-			for j := maxInt(0, y-r); j <= minInt(h-1, y+r); j++ {
-				for i := maxInt(0, x-r); i <= minInt(w-1, x+r); i++ {
-					dx, dy := float64(i-x), float64(j-y)
-					q := math.Exp(-(dx*dx + dy*dy) / (2 * sigma * sigma))
-					sum += q * float64(src[j*w+i])
-					ws += q
-				}
-			}
-			if ws > 0 {
-				out[y*w+x] = float32(sum / ws)
-			}
+		chromaBlurRow(horizontal[y*w:(y+1)*w], src[y*w:(y+1)*w], k)
+	}
+	out := make([]float32, len(src))
+	rows := make([][]float32, 0, len(k))
+	for y := 0; y < h; y++ {
+		lo, hi := maxInt(0, y-r), minInt(h-1, y+r)
+		rows = rows[:0]
+		for j := lo; j <= hi; j++ {
+			rows = append(rows, horizontal[j*w:(j+1)*w])
 		}
+		chromaBlurColumn(out[y*w:(y+1)*w], rows, k[lo-y+r:hi-y+r+1])
 	}
 	return out
 }

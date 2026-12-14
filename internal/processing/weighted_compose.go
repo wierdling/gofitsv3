@@ -7,6 +7,7 @@ import (
 	"sort"
 
 	"gofitsv3/internal/models"
+	"gofitsv3/internal/parallel"
 )
 
 // WeightedComposeSource is one already registered and stretched Compose
@@ -56,37 +57,40 @@ func WeightedComposeRGB(ctx context.Context, sources []WeightedComposeSource, wi
 			peaks[i] = peak
 		}
 	}
-	for pixel := 0; pixel < n; pixel++ {
-		if pixel&1023 == 0 {
-			select {
-			case <-ctx.Done():
-				return [3][]float32{}, ctx.Err()
-			default:
+	// Each output pixel depends only on the same pixel of every source, so
+	// the mix runs in parallel; the per-pixel source order is unchanged.
+	parallel.Range(n, func(start, end int) {
+		for pixel := start; pixel < end; pixel++ {
+			if pixel&1023 == 0 && ctx.Err() != nil {
+				return
 			}
-		}
-		var sum [3]float64
-		for i, source := range ordered {
-			value := source.Pixels[pixel]
-			if !finite32(value) || peaks[i] == 0 {
-				continue
-			}
-			v := float64(value / peaks[i])
-			weights := [3]float64{source.Weights.Red, source.Weights.Green, source.Weights.Blue}
-			for c, weight := range weights {
-				if weight > 0 {
-					sum[c] += v * weight
+			var sum [3]float64
+			for i, source := range ordered {
+				value := source.Pixels[pixel]
+				if !finite32(value) || peaks[i] == 0 {
+					continue
+				}
+				v := float64(value / peaks[i])
+				weights := [3]float64{source.Weights.Red, source.Weights.Green, source.Weights.Blue}
+				for c, weight := range weights {
+					if weight > 0 {
+						sum[c] += v * weight
+					}
 				}
 			}
+			for c := range out {
+				out[c][pixel] = float32(sum[c])
+			}
+			max := maxRGBAt(out, pixel)
+			if max > 1 {
+				out[0][pixel] /= max
+				out[1][pixel] /= max
+				out[2][pixel] /= max
+			}
 		}
-		for c := range out {
-			out[c][pixel] = float32(sum[c])
-		}
-		max := maxRGBAt(out, pixel)
-		if max > 1 {
-			out[0][pixel] /= max
-			out[1][pixel] /= max
-			out[2][pixel] /= max
-		}
+	})
+	if err := ctx.Err(); err != nil {
+		return [3][]float32{}, err
 	}
 	return out, nil
 }

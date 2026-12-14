@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"image"
 	"image/color"
-	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -77,6 +76,8 @@ func newMosaicWorkspace(app fyne.App, win fyne.Window) (fyne.CanvasObject, *fyne
 	saveBtn := widget.NewButton("Save Drizzle FITS", func() {})
 	saveBtn.Importance = widget.HighImportance
 	saveBtn.Disable()
+	savePNGBtn := widget.NewButton("Save PNG", func() {})
+	savePNGBtn.Disable()
 	sendToExamineBtn := widget.NewButton("Send to Examine", func() {
 		if globalSendToExamine == nil || state.result == nil {
 			return
@@ -185,6 +186,8 @@ func newMosaicWorkspace(app fyne.App, win fyne.Window) (fyne.CanvasObject, *fyne
 	ws.preview = preview
 	ws.statsLabel = statsLabel
 	ws.saveBtn = saveBtn
+	ws.savePNGBtn = savePNGBtn
+	savePNGBtn.OnTapped = ws.saveMosaicPNG
 	ws.sendToExamineBtn = sendToExamineBtn
 	ws.refLabel = refLabel
 	ws.mosaicHistogram = mosaicHistogram
@@ -381,6 +384,10 @@ func newMosaicWorkspace(app fyne.App, win fyne.Window) (fyne.CanvasObject, *fyne
 				return
 			}
 			results, err := mosaic.AlignInputsBySelectedStarsWithModeCtx(alignCtx, alignInputs, refStars, alignmentNumRefsFor(workerSnapshot.reference, settings.NumRefs), alignMode, settings.SearchRadiusArcsec)
+			if !mosaic.AlignmentStreamsPixels(alignMode) {
+				// Legacy modes loaded every frame; do not keep them resident.
+				ws.releaseInputPixels()
+			}
 			if alignCtx.Err() != nil {
 				pt.hide()
 				return
@@ -411,87 +418,7 @@ func newMosaicWorkspace(app fyne.App, win fyne.Window) (fyne.CanvasObject, *fyne
 					return
 				}
 
-				content := container.NewVBox()
-				checks := make([]*widget.Check, len(rows))
-				for i, r := range rows {
-					name := mosaic.InputLabel(workerSnapshot.inputs[r.stateIdx])
-					if r.result.Applied {
-						rot := 0.0
-						if r.result.HasManualTransform {
-							t := r.result.ManualTransform
-							rot = math.Atan2(t.D, t.A) * 180 / math.Pi
-						}
-						label := fmt.Sprintf("%s  X: %.2f  Y: %.2f  RotÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â°: %.4f", name, r.result.OffsetX, r.result.OffsetY, rot)
-						chk := widget.NewCheck(label, nil)
-						chk.SetChecked(true)
-						checks[i] = chk
-						content.Add(chk)
-						content.Add(widget.NewLabel(alignmentDiagnosticsText(r.result)))
-						diagBtn := widget.NewButton("Diagnostics…", func() {
-							showAlignmentDiagnosticsDialog(win, r, name)
-						})
-						content.Add(diagBtn)
-					} else {
-						label := fmt.Sprintf("%s  [failed: %s]", name, r.result.Error)
-						chk := widget.NewCheck(label, nil)
-						chk.Disable()
-						checks[i] = chk
-						content.Add(chk)
-					}
-				}
-
-				var d dialog.Dialog
-				exportBtn := widget.NewButton("Export CSV...", func() {
-					save := dialog.NewFileSave(func(uc fyne.URIWriteCloser, saveErr error) {
-						if saveErr != nil || uc == nil {
-							return
-						}
-						path := uc.URI().Path()
-						_ = uc.Close()
-						if filepath.Ext(path) == "" {
-							path += ".csv"
-						}
-						file, createErr := os.Create(path)
-						if createErr != nil {
-							dialog.ShowError(createErr, win)
-							return
-						}
-						writeErr := writeAlignmentCSV(file, rows, state.inputs)
-						closeErr := file.Close()
-						if writeErr != nil {
-							dialog.ShowError(writeErr, win)
-							return
-						}
-						if closeErr != nil {
-							dialog.ShowError(closeErr, win)
-							return
-						}
-						dialog.ShowInformation("Exported", "Alignment CSV exported successfully.", win)
-					}, win)
-					name := "alignment_results.csv"
-					if ws.activeFilter != "" {
-						name = ws.activeFilter + "_alignment_results.csv"
-					}
-					save.SetFileName(name)
-					save.SetFilter(storage.NewExtensionFileFilter([]string{".csv"}))
-					save.Show()
-				})
-				applyBtn := widget.NewButton("Apply", func() {
-					saveErr := ws.applyAlignmentRowsAndSave(rows, func(i int) bool {
-						return checks[i] != nil && checks[i].Checked
-					}, mosaic.MergeSaveAlignmentSidecar)
-					d.Hide()
-					ws.rebuildOffsetControls()
-					ws.updateStatus()
-					go ws.buildDrizzlePreview()
-					if saveErr != nil {
-						dialog.ShowError(saveErr, win)
-					}
-				})
-				scroll := container.NewVScroll(content)
-				scroll.SetMinSize(fyne.NewSize(520, 200))
-				d = dialog.NewCustom("Star Alignment Results", "Dismiss", container.NewVBox(scroll, container.NewGridWithColumns(2, exportBtn, applyBtn)), win)
-				d.Show()
+				ws.showAlignmentResults(win, rows, workerSnapshot, nil)
 			})
 		}()
 	}
@@ -913,12 +840,37 @@ func newMosaicWorkspace(app fyne.App, win fyne.Window) (fyne.CanvasObject, *fyne
 						}
 					})
 
+					exportNamesBtn := widget.NewButton("Export Selected Names", func() {
+						text := checkedFileNamesText(fileChecks)
+						if text == "" {
+							dialog.ShowInformation("Export Selected Names", "No files are checked.", win)
+							return
+						}
+						save := dialog.NewFileSave(func(uc fyne.URIWriteCloser, err error) {
+							if err != nil || uc == nil {
+								return
+							}
+							defer uc.Close()
+							if _, err := uc.Write([]byte(text)); err != nil {
+								dialog.ShowError(err, win)
+							}
+						}, win)
+						name := "filter_batch_files.txt"
+						if f := mosaic.FacetValue(filterSelect.Selected); f != "" {
+							name = f + "_files.txt"
+						}
+						save.SetFileName(name)
+						save.Resize(fyne.NewSize(640, 480))
+						save.Show()
+					})
+
 					body := container.NewVBox(
 						widget.NewLabel("Filter the discovered calibrated _flc/_flt inputs (each facet is optional):"),
 						widget.NewForm(formItems...),
-						container.NewGridWithColumns(2,
+						container.NewGridWithColumns(3,
 							widget.NewButton("Check All", func() { setAllFilesChecked(true) }),
 							widget.NewButton("Uncheck All", func() { setAllFilesChecked(false) }),
+							exportNamesBtn,
 						),
 						openPreviewBtn,
 						filesScroll,
@@ -1026,10 +978,20 @@ func newMosaicWorkspace(app fyne.App, win fyne.Window) (fyne.CanvasObject, *fyne
 				})
 				return
 			}
-			results, err := mosaic.AlignInputsByStarsWithMode(alignInputs, alignmentNumRefsFor(workerSnapshot.reference, settings.NumRefs), alignMode, settings.SearchRadiusArcsec, mosaic.AlignProgress{
-				Progress: func(done, total int) { pt.progress("Aligning", done, total) },
-				Ctx:      pt.ctx,
+			report, err := mosaic.AlignInputsByStarsReport(alignInputs, alignmentNumRefsFor(workerSnapshot.reference, settings.NumRefs), alignMode, settings.SearchRadiusArcsec, mosaic.AlignOptions{
+				Progress: mosaic.AlignProgress{
+					Progress: func(done, total int) { pt.progress("Aligning", done, total) },
+					Ctx:      pt.ctx,
+				},
+				ByExposure: !settings.AlignRomanDetectorsSeparately,
 			})
+			results := report.Results
+			coverageLines := mosaic.FormatRomanExposureCoverage(mosaic.RomanCoverageForState(workerSnapshot.inputs, report.Coverage))
+			logRomanCoverage("starAlign", coverageLines)
+			if !mosaic.AlignmentStreamsPixels(alignMode) {
+				// Legacy modes loaded every frame; do not keep them resident.
+				ws.releaseInputPixels()
+			}
 			if alignCtx.Err() != nil {
 				pt.hide()
 				return
@@ -1061,91 +1023,14 @@ func newMosaicWorkspace(app fyne.App, win fyne.Window) (fyne.CanvasObject, *fyne
 					return
 				}
 				if len(rows) == 0 {
+					// The coverage summary is a results tab; with no results it
+					// is shown on its own.
+					showRomanCoverageDialog(win, coverageLines)
 					dialog.ShowInformation("Star Alignment", "No alignment results to review.", win)
 					return
 				}
 
-				content := container.NewVBox()
-				checks := make([]*widget.Check, len(rows))
-				for i, r := range rows {
-					name := mosaic.InputLabel(workerSnapshot.inputs[r.stateIdx])
-					if r.result.Applied {
-						rot := 0.0
-						if r.result.HasManualTransform {
-							t := r.result.ManualTransform
-							rot = math.Atan2(t.D, t.A) * 180 / math.Pi
-						}
-						label := fmt.Sprintf("%s  X: %.2f  Y: %.2f  Rot (deg): %.4f", name, r.result.OffsetX, r.result.OffsetY, rot)
-						chk := widget.NewCheck(label, nil)
-						chk.SetChecked(true)
-						checks[i] = chk
-						content.Add(chk)
-						content.Add(widget.NewLabel(alignmentDiagnosticsText(r.result)))
-						diagBtn := widget.NewButton("Diagnostics…", func() {
-							showAlignmentDiagnosticsDialog(win, r, name)
-						})
-						content.Add(diagBtn)
-					} else {
-						label := fmt.Sprintf("%s  [failed: %s]", name, r.result.Error)
-						chk := widget.NewCheck(label, nil)
-						chk.Disable()
-						checks[i] = chk
-						content.Add(chk)
-					}
-				}
-
-				var d dialog.Dialog
-				exportBtn := widget.NewButton("Export CSV...", func() {
-					save := dialog.NewFileSave(func(uc fyne.URIWriteCloser, saveErr error) {
-						if saveErr != nil || uc == nil {
-							return
-						}
-						path := uc.URI().Path()
-						_ = uc.Close()
-						if filepath.Ext(path) == "" {
-							path += ".csv"
-						}
-						file, createErr := os.Create(path)
-						if createErr != nil {
-							dialog.ShowError(createErr, win)
-							return
-						}
-						writeErr := writeAlignmentCSV(file, rows, state.inputs)
-						closeErr := file.Close()
-						if writeErr != nil {
-							dialog.ShowError(writeErr, win)
-							return
-						}
-						if closeErr != nil {
-							dialog.ShowError(closeErr, win)
-							return
-						}
-						dialog.ShowInformation("Exported", "Alignment CSV exported successfully.", win)
-					}, win)
-					name := "alignment_results.csv"
-					if ws.activeFilter != "" {
-						name = ws.activeFilter + "_alignment_results.csv"
-					}
-					save.SetFileName(name)
-					save.SetFilter(storage.NewExtensionFileFilter([]string{".csv"}))
-					save.Show()
-				})
-				applyBtn := widget.NewButton("Apply", func() {
-					saveErr := ws.applyAlignmentRowsAndSave(rows, func(i int) bool {
-						return checks[i] != nil && checks[i].Checked
-					}, mosaic.MergeSaveAlignmentSidecar)
-					d.Hide()
-					ws.rebuildOffsetControls()
-					ws.updateStatus()
-					go ws.buildDrizzlePreview()
-					if saveErr != nil {
-						dialog.ShowError(saveErr, win)
-					}
-				})
-				scroll := container.NewVScroll(content)
-				scroll.SetMinSize(fyne.NewSize(520, 200))
-				d = dialog.NewCustom("Star Alignment Results", "Dismiss", container.NewVBox(scroll, container.NewGridWithColumns(2, exportBtn, applyBtn)), win)
-				d.Show()
+				ws.showAlignmentResults(win, rows, workerSnapshot, coverageLines)
 			})
 		}()
 	})
@@ -1198,14 +1083,30 @@ func newMosaicWorkspace(app fyne.App, win fyne.Window) (fyne.CanvasObject, *fyne
 			if filepath.Ext(path) == "" {
 				path += ".fits"
 			}
-			if err := mosaic.SaveResultFITS(path, state.result); err != nil {
-				dialog.ShowError(err, win)
-				return
-			}
-			state.resultName = filepath.Base(path)
-			stats := histogram.Compute(state.result.Pixels)
-			ws.statsLabel.SetText(mosaicStatsText(state.resultName, stats.Mean, stats.Std, state.result.Width, state.result.Height))
-			dialog.ShowInformation("Saved", "Drizzle FITS saved successfully.", win)
+			// Writing a large mosaic takes a while; keep it off the UI thread.
+			result := state.result
+			go func() {
+				pt := newProgressTracker("Saving", "Writing drizzle FITS...", win)
+				err := mosaic.SaveResultFITS(path, result)
+				var stats histogram.Stats
+				if err == nil {
+					stats = histogram.Compute(result.Pixels)
+				}
+				mosaic.ReleaseMemory()
+				pt.hide()
+				fyne.Do(func() {
+					if err != nil {
+						dialog.ShowError(err, win)
+						return
+					}
+					// A rebuild may have replaced the result while it was written.
+					if state.result == result {
+						state.resultName = filepath.Base(path)
+						ws.statsLabel.SetText(mosaicStatsText(state.resultName, stats.Mean, stats.Std, result.Width, result.Height))
+					}
+					dialog.ShowInformation("Saved", "Drizzle FITS saved successfully.", win)
+				})
+			}()
 		}, win)
 		drizzleName := "mosaic_drizzle.fits"
 		if ws.activeFilter != "" {
@@ -1386,6 +1287,12 @@ func newMosaicWorkspace(app fyne.App, win fyne.Window) (fyne.CanvasObject, *fyne
 				return
 			}
 			inp.ReferenceOnly = true
+			// Keep the baseline as metadata only. A baseline can be a whole
+			// earlier mosaic; star mode and alignment reload its pixels when
+			// they need them.
+			inp.HDU.Data.Pixels = nil
+			inp.ERRPixels = nil
+			inp.WeightPixels = nil
 			ws.confirmReferenceFrameChange(&inp, func() {
 				state.referenceInput = &inp
 				refLabel.SetText("Reference: " + filepath.Base(path))
@@ -1522,7 +1429,7 @@ func newMosaicWorkspace(app fyne.App, win fyne.Window) (fyne.CanvasObject, *fyne
 	})
 
 	previewHeader := container.NewVBox(
-		container.NewHBox(layout.NewSpacer(), statsLabel, saveBtn, sendToExamineBtn),
+		container.NewHBox(layout.NewSpacer(), statsLabel, saveBtn, savePNGBtn, sendToExamineBtn),
 		mosaicHistogram,
 	)
 	previewFooter := container.NewHBox(

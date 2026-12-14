@@ -15,6 +15,7 @@ import (
 
 	"gofitsv3/internal/debuglog"
 	"gofitsv3/internal/models"
+	"gofitsv3/internal/mosaic"
 )
 
 func (ws *composeWorkspace) saveProject() {
@@ -181,6 +182,9 @@ func (ws *composeWorkspace) loadProject() {
 		if project.YellowLayer.Open {
 			layerStates = append(layerStates, project.YellowLayer)
 		}
+		// Projects saved before layers could carry luminance stored a separate
+		// Dedicated L input; it becomes a luminance layer.
+		layerStates, project.LRGB = migrateDedicatedLToLayer(layerStates, project.LRGB)
 		if len(layerStates) > maxOverlayLayers {
 			layerStates = layerStates[:maxOverlayLayers]
 		}
@@ -452,9 +456,7 @@ func (ws *composeWorkspace) loadProject() {
 					}
 					ws.starGeometryBlinkID = project.StarStretchGeometryBlinkID
 					ws.lrgbMu.Lock()
-					ws.dedicatedL = nil
 					ws.lrgbSettings = project.LRGB
-					ws.lrgbGeneration++
 					ws.lrgbMu.Unlock()
 					ws.stopBlink()
 					ws.blinkCheck.SetChecked(false)
@@ -507,6 +509,9 @@ func (ws *composeWorkspace) loadProject() {
 					}
 					progressDialog.Hide()
 					debuglog.Log("load compose project: previews refreshed")
+					// The previous project's images and the load buffers are
+					// unreferenced now.
+					go mosaic.ReleaseMemory()
 				})
 			})
 		}()

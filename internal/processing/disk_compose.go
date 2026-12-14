@@ -87,9 +87,6 @@ func ComposeDisk(ctx context.Context, req DiskComposeRequest) (DiskComposeResult
 	if w <= 0 || h <= 0 {
 		return DiskComposeResult{}, errors.New("invalid reference dimensions")
 	}
-	if req.LRGB.Enabled {
-		return DiskComposeResult{}, errors.New("disk-backed Compose does not support LRGB; disable LRGB or use normal Compose")
-	}
 	for i := range req.Output {
 		if req.Output[i] == "" {
 			return DiskComposeResult{}, fmt.Errorf("missing output path %d", i)
@@ -110,6 +107,15 @@ func ComposeDisk(ctx context.Context, req DiskComposeRequest) (DiskComposeResult
 			}
 		}
 	}
+	// A luminance layer is not a colour source: it is never tinted, blended or
+	// counted as a weighted source. It feeds the LRGB pass instead.
+	luminance := diskLuminanceOverlay(req.Overlays)
+	req.Overlays = colourDiskOverlays(req.Overlays)
+	lrgb, err := newDiskLRGBPass(req, luminance, w, h)
+	if err != nil {
+		return DiskComposeResult{}, err
+	}
+	defer lrgb.cleanup()
 	weightedSources := 3
 	for _, ov := range req.Overlays {
 		if ov.Channel.ArtifactPath != "" {
@@ -117,7 +123,7 @@ func ComposeDisk(ctx context.Context, req DiskComposeRequest) (DiskComposeResult
 		}
 	}
 	if (models.ComposeProject{CompositionMode: req.CompositionMode}).ResolveComposeMode(weightedSources) == models.ComposeModeWeighted {
-		return composeDiskWeighted(ctx, req, w, h)
+		return composeDiskWeighted(ctx, req, lrgb, w, h)
 	}
 	prepared := [3]string{}
 	// Every intermediate is staging-owned and must disappear on all failure
@@ -222,6 +228,9 @@ func ComposeDisk(ctx context.Context, req DiskComposeRequest) (DiskComposeResult
 			return DiskComposeResult{}, err
 		}
 	}
+	if err := lrgb.apply(ctx, previewPaths); err != nil {
+		return DiskComposeResult{}, err
+	}
 	preview, stats, err := diskCompositePreviewForCompose(ctx, previewPaths, w, h, req.PreviewMax, nil)
 	if err != nil {
 		return DiskComposeResult{}, err
@@ -240,6 +249,18 @@ func ComposeDisk(ctx context.Context, req DiskComposeRequest) (DiskComposeResult
 	return DiskComposeResult{Preview: preview, PreviewWidth: (w + step - 1) / step, PreviewHeight: (h + step - 1) / step, Width: w, Height: h, Stats: stats}, nil
 }
 
+// colourDiskOverlays returns the overlays that are not luminance layers. The
+// input slice is not modified.
+func colourDiskOverlays(overlays []DiskOverlay) []DiskOverlay {
+	colour := make([]DiskOverlay, 0, len(overlays))
+	for _, ov := range overlays {
+		if !ov.Settings.IsLuminance() {
+			colour = append(colour, ov)
+		}
+	}
+	return colour
+}
+
 func sameDiskPath(a, b string) bool {
 	if a == "" || b == "" {
 		return false
@@ -256,7 +277,7 @@ func sameDiskPath(a, b string) bool {
 // float32 planes. Sources are opened and streamed one at a time; the output
 // destinations are not touched until all accumulation and preview work has
 // completed.
-func composeDiskWeighted(ctx context.Context, req DiskComposeRequest, w, h int) (DiskComposeResult, error) {
+func composeDiskWeighted(ctx context.Context, req DiskComposeRequest, lrgb *diskLRGBPass, w, h int) (DiskComposeResult, error) {
 	acc := [3]string{}
 	txs := [3]*fitsio.Float32ArtifactTransaction{}
 	cleanup := func() {
@@ -351,6 +372,9 @@ func composeDiskWeighted(ctx context.Context, req DiskComposeRequest, w, h int) 
 		if err := req.StarWhitening.ApplyDisk(ctx, acc); err != nil {
 			return DiskComposeResult{}, fmt.Errorf("white stars: %w", err)
 		}
+	}
+	if err := lrgb.apply(ctx, acc); err != nil {
+		return DiskComposeResult{}, fmt.Errorf("luminance: %w", err)
 	}
 	preview, stats, err := diskCompositePreviewForCompose(ctx, [3]string{acc[0], acc[1], acc[2]}, w, h, req.PreviewMax, nil)
 	if err != nil {

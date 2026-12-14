@@ -1,5 +1,6 @@
-// Package asdfio validates the small, JWST ImageModel subset of ASDF used by
-// the first native reader. It deliberately does not decode array payloads.
+// Package asdfio validates and reads the subset of ASDF used by calibrated
+// imaging products: the JWST ImageModel and the Roman WFI wfi_image model.
+// Array payloads are decoded only on request, streaming one row at a time.
 package asdfio
 
 import (
@@ -13,6 +14,7 @@ import (
 	"math"
 	"os"
 	"strings"
+	"sync"
 
 	"gopkg.in/yaml.v3"
 )
@@ -30,9 +32,12 @@ const (
 type Block struct {
 	Index                                  int
 	Offset, PayloadOffset, Size, Allocated int64
-	Flags                                  uint32
-	Compression                            [4]byte
-	Checksum                               [16]byte
+	// DataSize is the uncompressed byte count; it equals Size for
+	// uncompressed blocks.
+	DataSize    int64
+	Flags       uint32
+	Compression [4]byte
+	Checksum    [16]byte
 }
 type Array struct {
 	Role             string
@@ -46,8 +51,61 @@ type Document struct {
 	Path              string
 	Version, Standard string
 	Root              *yaml.Node
-	Arrays            map[string]Array
-	Blocks            []Block
+	// Model is the mapping that holds the arrays and "meta": the document
+	// root for JWST, the "roman" node for Roman WFI.
+	Model *yaml.Node
+	// Roman reports a Roman WFI wfi_image model.
+	Roman  bool
+	Arrays map[string]Array
+	Blocks []Block
+	// verified records the blocks whose checksum this document has already
+	// verified, so a block read again through the same document (or a
+	// PixelIndex of it) is not hashed again. Nil means always verify.
+	verified *verifiedBlocks
+}
+
+// verifiedBlocks is the set of block indexes whose checksum has been verified.
+type verifiedBlocks struct {
+	mu   sync.Mutex
+	done map[int]bool
+}
+
+func (v *verifiedBlocks) has(index int) bool {
+	if v == nil {
+		return false
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.done[index]
+}
+
+func (v *verifiedBlocks) add(index int) {
+	if v == nil {
+		return
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.done == nil {
+		v.done = map[int]bool{}
+	}
+	v.done[index] = true
+}
+
+// PixelIndex returns a copy of the document that keeps only what array reads
+// need (the array descriptors and block table) and drops the parsed YAML tree,
+// which for Roman files is tens of megabytes of nodes. It shares the record of
+// verified block checksums with d. Metadata and GWCS compilation need the full
+// document.
+func (d *Document) PixelIndex() *Document {
+	return &Document{
+		Path:     d.Path,
+		Version:  d.Version,
+		Standard: d.Standard,
+		Roman:    d.Roman,
+		Arrays:   d.Arrays,
+		Blocks:   d.Blocks,
+		verified: d.verified,
+	}
 }
 
 // Open validates an ASDF container and the observed JWST ImageModel profile.
@@ -68,9 +126,9 @@ func Parse(r io.ReaderAt, path string) (*Document, error) {
 	}
 	root := new(yaml.Node)
 	if err := yaml.Unmarshal(h.yaml, root); err != nil {
-		return nil, fmt.Errorf("asdf YAML: %w", err)
+		return nil, fmt.Errorf("invalid ASDF YAML header: %w", err)
 	}
-	d := &Document{Path: path, Version: h.version, Standard: h.standard, Root: root, Arrays: map[string]Array{}}
+	d := &Document{Path: path, Version: h.version, Standard: h.standard, Root: root, Arrays: map[string]Array{}, verified: &verifiedBlocks{}}
 	if d.Version != SupportedVersion {
 		return nil, fmt.Errorf("unsupported ASDF version %q (supported %s)", d.Version, SupportedVersion)
 	}
@@ -96,17 +154,19 @@ type header struct {
 
 func readHeader(r io.ReaderAt) (header, error) {
 	var b []byte
-	chunk := make([]byte, 4096)
+	// Roman headers carry megabytes of pipeline logs, so read in large chunks
+	// and search only the newly read bytes (plus a terminator-sized overlap).
+	chunk := make([]byte, 256<<10)
 	for len(b) < maxHeader {
 		want := maxHeader - len(b)
 		if want > len(chunk) {
 			want = len(chunk)
 		}
-		part := make([]byte, want)
-		n, err := r.ReadAt(part, int64(len(b)))
-		b = append(b, part[:n]...)
-		if end := bytes.Index(b, []byte("\n...\n")); end >= 0 {
-			b = b[:end+5]
+		n, err := r.ReadAt(chunk[:want], int64(len(b)))
+		searchFrom := max(len(b)-4, 0)
+		b = append(b, chunk[:n]...)
+		if end := bytes.Index(b[searchFrom:], []byte("\n...\n")); end >= 0 {
+			b = b[:searchFrom+end+5]
 			break
 		}
 		if err != nil {
@@ -147,11 +207,9 @@ func readHeader(r io.ReaderAt) (header, error) {
 		return header{}, errors.New("ASDF YAML header terminator not found")
 	}
 	yamlStart := lineEnd + 1
+	// Parse unmarshals these bytes once; a second validity pass here would
+	// double the cost of the multi-megabyte Roman headers.
 	y := b[yamlStart : end+5]
-	var probe yaml.Node
-	if err := yaml.Unmarshal(y, &probe); err != nil {
-		return header{}, fmt.Errorf("invalid ASDF YAML header: %w", err)
-	}
 	return header{yaml: y, start: int64(end + 5), version: version, standard: standard}, nil
 }
 
@@ -199,16 +257,22 @@ func scanBlocks(r io.ReaderAt, start int64) ([]Block, error) {
 		allocated := int64(binary.BigEndian.Uint64(h[14:22]))
 		size := int64(binary.BigEndian.Uint64(h[22:30]))
 		dataSize := int64(binary.BigEndian.Uint64(h[30:38]))
-		if !bytes.Equal(compression, []byte{0, 0, 0, 0}) {
-			return nil, fmt.Errorf("unsupported ASDF block compression %x at offset %d", compression, pos)
+		compressed := bytes.Equal(compression, compressionLZ4[:])
+		if !compressed && !bytes.Equal(compression, []byte{0, 0, 0, 0}) {
+			return nil, fmt.Errorf("unsupported ASDF block compression %q at offset %d", strings.TrimRight(string(compression), "\x00"), pos)
 		}
 		if flags != 0 {
 			return nil, fmt.Errorf("unsupported ASDF block flags 0x%x at offset %d", flags, pos)
 		}
-		if size < 0 || dataSize != size || allocated < size || allocated > st.Size()-pos-blockPreambleSize-headerSize {
+		// lz4 expands at most about 255x per stored byte; a larger declared
+		// size is corrupt and would otherwise drive a huge allocation.
+		if compressed && dataSize > size*256 {
+			return nil, fmt.Errorf("ASDF lz4 block at offset %d declares %d bytes from %d stored", pos, dataSize, size)
+		}
+		if size < 0 || dataSize < 0 || (!compressed && dataSize != size) || allocated < size || allocated > st.Size()-pos-blockPreambleSize-headerSize {
 			return nil, fmt.Errorf("invalid ASDF block size at offset %d", pos)
 		}
-		b := Block{Index: len(out), Offset: pos, PayloadOffset: pos + blockPreambleSize + headerSize, Size: size, Allocated: allocated, Flags: flags}
+		b := Block{Index: len(out), Offset: pos, PayloadOffset: pos + blockPreambleSize + headerSize, Size: size, Allocated: allocated, DataSize: dataSize, Flags: flags}
 		copy(b.Compression[:], compression)
 		copy(b.Checksum[:], h[38:54])
 		out = append(out, b)
@@ -226,6 +290,18 @@ func validateTree(root *yaml.Node, d *Document) error {
 		return errors.New("ASDF YAML root must be a mapping")
 	}
 	for i := 0; i+1 < len(n.Content); i += 2 {
+		if n.Content[i].Value == "roman" {
+			model := resolveAlias(n.Content[i+1])
+			if model == nil || model.Kind != yaml.MappingNode || !strings.Contains(model.Tag, "/roman/tags/wfi_image-") {
+				return fmt.Errorf("unsupported Roman ASDF model (tag %q); only wfi_image is supported", model.Tag)
+			}
+			n = model
+			d.Roman = true
+			break
+		}
+	}
+	d.Model = n
+	for i := 0; i+1 < len(n.Content); i += 2 {
 		key, val := n.Content[i], n.Content[i+1]
 		role := key.Value
 		if role != "data" && role != "dq" && role != "err" && role != "var_flat" && role != "var_poisson" && role != "var_rnoise" {
@@ -239,12 +315,15 @@ func validateTree(root *yaml.Node, d *Document) error {
 			return fmt.Errorf("ASDF %s source block %d is unavailable", role, a.Source)
 		}
 		a.Block = d.Blocks[a.Source]
-		if a.Block.Size != expectedBytes(a) {
-			return fmt.Errorf("ASDF %s block %d is %d bytes, need exactly %d for shape and datatype", role, a.Source, a.Block.Size, expectedBytes(a))
+		if want := expectedBytes(a); want == 1<<63-1 || a.Block.DataSize != want {
+			return fmt.Errorf("ASDF %s block %d is %d bytes, need exactly %d for shape and datatype", role, a.Source, a.Block.DataSize, expectedBytes(a))
 		}
 		d.Arrays[role] = a
 	}
 	if _, ok := d.Arrays["data"]; !ok {
+		if d.Roman {
+			return errors.New("Roman ASDF wfi_image missing data array")
+		}
 		return errors.New("JWST ASDF ImageModel missing data array")
 	}
 	return nil
@@ -254,7 +333,7 @@ func expectedBytes(a Array) int64 {
 	if len(a.Shape) != 2 {
 		return 0
 	}
-	bytesPerSample := int64(4)
+	bytesPerSample := int64(sampleBytes(a.DType))
 	var count int64 = 1
 	for _, dimension := range a.Shape {
 		if dimension <= 0 || count > (1<<63-1)/dimension {
@@ -332,7 +411,9 @@ func arrayFromNode(role string, n *yaml.Node) (Array, error) {
 	if len(a.Shape) != 2 {
 		return a, fmt.Errorf("ASDF %s must be a 2-D array", role)
 	}
-	if a.DType != "float32" && role != "dq" {
+	// float16 is accepted for uncertainty planes only (Roman stores err and
+	// variances as half precision); science data must be float32.
+	if role != "dq" && a.DType != "float32" && !(a.DType == "float16" && role != "data") {
 		return a, fmt.Errorf("ASDF %s datatype %q is unsupported", role, a.DType)
 	}
 	if role == "dq" && a.DType != "uint32" {
@@ -347,30 +428,40 @@ func arrayFromNode(role string, n *yaml.Node) (Array, error) {
 	return a, nil
 }
 
-// ReadArray decodes one supported root array. It allocates only the requested
-// array and validates the ASDF block checksum when a checksum is present.
+// ReadArray decodes one supported array into a newly allocated slice. The
+// block is streamed (decompressed chunk by chunk) straight into the output, so
+// no full copy of the stored payload is held. The block checksum is verified
+// when present.
 func (d *Document) ReadArray(role string) ([]float32, []uint32, error) {
 	a, ok := d.Arrays[role]
 	if !ok {
 		return nil, nil, fmt.Errorf("ASDF array %q is unavailable", role)
 	}
-	f, err := os.Open(d.Path)
+	width, height := int(a.Shape[1]), int(a.Shape[0])
+	var floats []float32
+	var dqs []uint32
+	if role == "dq" {
+		dqs = make([]uint32, width*height)
+	} else {
+		floats = make([]float32, width*height)
+	}
+	err := d.StreamArray(context.Background(), role, func(y int, rowF []float32, rowDQ []uint32) error {
+		if dqs != nil {
+			copy(dqs[y*width:], rowDQ)
+		} else {
+			copy(floats[y*width:], rowF)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, nil, err
 	}
-	defer f.Close()
-	payload := make([]byte, a.Block.Size)
-	if _, err := f.ReadAt(payload, a.Block.PayloadOffset); err != nil {
-		return nil, nil, fmt.Errorf("ASDF %s payload: %w", role, err)
-	}
-	if err := verifyChecksum(payload, a.Block.Checksum[:]); err != nil {
-		return nil, nil, fmt.Errorf("ASDF %s checksum: %w", role, err)
-	}
-	return decodePayload(a, payload)
+	return floats, dqs, nil
 }
 
 // StreamArray decodes one row at a time. The callback must consume its slices
-// before returning; the buffers are reused on the next row.
+// before returning; the buffers are reused on the next row. Compressed blocks
+// hold one decompressed chunk at a time.
 func (d *Document) StreamArray(ctx context.Context, role string, fn func(int, []float32, []uint32) error) error {
 	if fn == nil {
 		return errors.New("ASDF row callback is required")
@@ -384,36 +475,37 @@ func (d *Document) StreamArray(ctx context.Context, role string, fn func(int, []
 		return err
 	}
 	defer f.Close()
-	if _, err := f.Seek(a.Block.PayloadOffset, io.SeekStart); err != nil {
-		return err
+	payload := newPayloadReader(f, a.Block)
+	if d.verified.has(a.Block.Index) {
+		payload.skipChecksum()
 	}
 	width, height := int(a.Shape[1]), int(a.Shape[0])
-	buf := make([]byte, width*4)
-	rowArray := a
-	rowArray.Shape = append([]int64(nil), a.Shape...)
-	rowArray.Shape[0] = 1
-	hash := md5.New()
+	buf := make([]byte, width*sampleBytes(a.DType))
+	var rowF []float32
+	var rowDQ []uint32
+	if role == "dq" {
+		rowDQ = make([]uint32, width)
+	} else {
+		rowF = make([]float32, width)
+	}
 	for y := 0; y < height; y++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if _, err := io.ReadFull(f, buf); err != nil {
-			return fmt.Errorf("ASDF %s payload row %d: %w", role, y, err)
+		if _, err := io.ReadFull(payload, buf); err != nil {
+			return fmt.Errorf("ASDF %s payload row %d: %w", role, y, unexpected(err))
 		}
-		if _, err := hash.Write(buf); err != nil {
+		if err := decodeRow(a, buf, rowF, rowDQ); err != nil {
 			return err
 		}
-		floats, dqs, err := decodePayload(rowArray, buf)
-		if err != nil {
-			return err
-		}
-		if err := fn(y, floats, dqs); err != nil {
+		if err := fn(y, rowF, rowDQ); err != nil {
 			return err
 		}
 	}
-	if err := verifyDigest(hash.Sum(nil), a.Block.Checksum[:]); err != nil {
+	if err := payload.finish(); err != nil {
 		return fmt.Errorf("ASDF %s checksum: %w", role, err)
 	}
+	d.verified.add(a.Block.Index)
 	return nil
 }
 
@@ -444,25 +536,111 @@ func checksumAbsent(checksum []byte) bool {
 	return true
 }
 
+// sampleBytes is the stored size of one element of a supported datatype.
+func sampleBytes(dtype string) int {
+	if dtype == "float16" {
+		return 2
+	}
+	return 4
+}
+
+// decodePayload decodes a whole stored array into new slices. It is kept for
+// tests and small arrays; large planes use StreamArray.
 func decodePayload(a Array, payload []byte) ([]float32, []uint32, error) {
 	n := int(a.Shape[0] * a.Shape[1])
-	if len(payload) < n*4 {
+	if len(payload) < n*sampleBytes(a.DType) {
 		return nil, nil, io.ErrUnexpectedEOF
 	}
 	if a.Role == "dq" {
 		out := make([]uint32, n)
-		for i := range out {
-			out[i] = binary.LittleEndian.Uint32(payload[i*4:])
-		}
-		return nil, out, nil
+		return nil, out, decodeRow(a, payload, nil, out)
 	}
 	out := make([]float32, n)
+	return out, nil, decodeRow(a, payload, out, nil)
+}
+
+// decodeRow converts stored bytes into the caller's float or dq slice (exactly
+// one is non-nil), avoiding a per-row allocation.
+func decodeRow(a Array, payload []byte, floats []float32, dqs []uint32) error {
 	var order binary.ByteOrder = binary.LittleEndian
 	if a.ByteOrder == "big" {
 		order = binary.BigEndian
+	} else {
+		// Little-endian is what the pipelines write. Calling the concrete
+		// decoder lets it inline; the interface call below costs several
+		// times more per sample on 16.7M-pixel planes.
+		le := binary.LittleEndian
+		switch {
+		case dqs != nil:
+			if len(payload) < len(dqs)*4 {
+				return io.ErrUnexpectedEOF
+			}
+			for i := range dqs {
+				dqs[i] = le.Uint32(payload[i*4:])
+			}
+		case a.DType == "float16":
+			if len(payload) < len(floats)*2 {
+				return io.ErrUnexpectedEOF
+			}
+			for i := range floats {
+				floats[i] = float16ToFloat32(le.Uint16(payload[i*2:]))
+			}
+		default:
+			if len(payload) < len(floats)*4 {
+				return io.ErrUnexpectedEOF
+			}
+			for i := range floats {
+				floats[i] = math.Float32frombits(le.Uint32(payload[i*4:]))
+			}
+		}
+		return nil
 	}
-	for i := range out {
-		out[i] = math.Float32frombits(order.Uint32(payload[i*4:]))
+	if dqs != nil {
+		if len(payload) < len(dqs)*4 {
+			return io.ErrUnexpectedEOF
+		}
+		for i := range dqs {
+			dqs[i] = order.Uint32(payload[i*4:])
+		}
+		return nil
 	}
-	return out, nil, nil
+	if a.DType == "float16" {
+		if len(payload) < len(floats)*2 {
+			return io.ErrUnexpectedEOF
+		}
+		for i := range floats {
+			floats[i] = float16ToFloat32(order.Uint16(payload[i*2:]))
+		}
+		return nil
+	}
+	if len(payload) < len(floats)*4 {
+		return io.ErrUnexpectedEOF
+	}
+	for i := range floats {
+		floats[i] = math.Float32frombits(order.Uint32(payload[i*4:]))
+	}
+	return nil
+}
+
+// float16ToFloat32 converts an IEEE 754 binary16 value exactly, including
+// subnormals, signed zero, infinities and NaN.
+func float16ToFloat32(h uint16) float32 {
+	sign := uint32(h>>15) << 31
+	exp := uint32(h>>10) & 0x1f
+	frac := uint32(h) & 0x3ff
+	switch {
+	case exp == 0 && frac == 0:
+		return math.Float32frombits(sign)
+	case exp == 0:
+		// Subnormal: value = frac * 2^-24, exact in float32.
+		v := float32(frac) * (1.0 / (1 << 24))
+		if sign != 0 {
+			v = -v
+		}
+		return v
+	case exp == 0x1f:
+		return math.Float32frombits(sign | 0x7f800000 | frac<<13)
+	default:
+		return math.Float32frombits(sign | (exp+112)<<23 | frac<<13)
+	}
 }

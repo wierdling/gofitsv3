@@ -401,8 +401,11 @@ func detectStarMask(pixels []float32, width, height int, valid []bool, bg, sigma
 	}
 
 	type pt struct{ x, y int }
-	var peaks []pt
-	for y := 1; y < height-1; y++ {
+	// Rows are scanned in parallel and their peaks joined in row order, which
+	// is the order the serial scan produced.
+	rowPeaks := make([][]pt, height)
+	parallelRows(1, height-1, func(y int) {
+		var peaks []pt
 		for x := 1; x < width-1; x++ {
 			i := y*width + x
 			if !pixOK(i) {
@@ -431,6 +434,11 @@ func detectStarMask(pixels []float32, width, height int, valid []bool, bg, sigma
 				peaks = append(peaks, pt{x, y})
 			}
 		}
+		rowPeaks[y] = peaks
+	})
+	var peaks []pt
+	for _, row := range rowPeaks {
+		peaks = append(peaks, row...)
 	}
 	if len(peaks) == 0 {
 		return nil, 0

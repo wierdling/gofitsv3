@@ -10,6 +10,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
@@ -17,6 +19,7 @@ import (
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/storage"
 	"fyne.io/fyne/v2/widget"
+	"gofitsv3/internal/debuglog"
 	"gofitsv3/internal/mosaic"
 	"gofitsv3/internal/processing"
 )
@@ -29,10 +32,65 @@ func alignmentDiagnosticsText(r mosaic.StarAlignmentResult) string {
 	if r.RScaleRMS > 0 {
 		text += fmt.Sprintf("\nRScale RMS %.3f (max %.3f) vs affine %.3f", r.RScaleRMS, r.RScaleMaxError, r.RadialRMS)
 	}
+	if r.ExposureGroup != "" {
+		text += fmt.Sprintf("\nAligned with exposure %s (%d detectors)", r.ExposureGroup, r.GroupMembers)
+		if r.GroupMatchedStars > 0 {
+			text += fmt.Sprintf(": exposure fit %d stars, RMS %.3f", r.GroupMatchedStars, r.GroupRMS)
+		}
+		if r.DetectorCheckStars > 0 {
+			text += fmt.Sprintf("; detector check %.3f px from %d stars", r.DetectorOffsetPx, r.DetectorCheckStars)
+		}
+		if r.DetectorRefined {
+			text += "; detector refined on its own"
+		}
+	}
 	if r.Warnings != "" {
 		text += "\nWarnings: " + r.Warnings
 	}
 	return text
+}
+
+// alignmentGroupSuffix marks a result row aligned with its Roman exposure,
+// and one whose detector was refined on its own.
+func alignmentGroupSuffix(r mosaic.StarAlignmentResult) string {
+	switch {
+	case r.DetectorRefined:
+		return "  [exposure, detector refined]"
+	case r.ExposureGroup != "":
+		return "  [exposure]"
+	}
+	return ""
+}
+
+// romanCoverageMessage returns the text of the end-of-alignment summary of
+// Roman WFI exposures with missing, unreadable or excluded detectors, or ""
+// when every exposure was complete.
+func romanCoverageMessage(lines []string) string {
+	if len(lines) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d Roman WFI exposure(s) did not have all 18 detectors:\n\n%s\n\nIncomplete exposures were still aligned with the detectors they have.", len(lines), strings.Join(lines, "\n"))
+}
+
+// showRomanCoverageDialog shows the coverage summary when any exposure is
+// incomplete. Call on the UI thread.
+func showRomanCoverageDialog(win fyne.Window, lines []string) {
+	msg := romanCoverageMessage(lines)
+	if msg == "" {
+		return
+	}
+	label := widget.NewLabel(msg)
+	label.Wrapping = fyne.TextWrapWord
+	scroll := container.NewVScroll(label)
+	scroll.SetMinSize(fyne.NewSize(560, 220))
+	dialog.ShowCustom("Roman WFI Detector Coverage", "OK", scroll, win)
+}
+
+// logRomanCoverage writes the coverage summary to the debug log.
+func logRomanCoverage(source string, lines []string) {
+	for _, line := range lines {
+		debuglog.Log(fmt.Sprintf("%s: incomplete Roman exposure %s", source, line))
+	}
 }
 
 func alignmentResiduals(r mosaic.StarAlignmentResult) []processing.Residual {
@@ -186,7 +244,21 @@ type alignmentResultRow struct {
 	reference           mosaic.Input
 	targetGeneration    uint64
 	referenceGeneration uint64
+	// base says which image the fit was made against: baseStateIdx is its
+	// workspace input index when base is alignmentBaseInput.
+	base         alignmentBaseKind
+	baseStateIdx int
 }
+
+// alignmentBaseKind says what a result was fitted against.
+type alignmentBaseKind int
+
+const (
+	alignmentBaseUnknown  alignmentBaseKind = iota
+	alignmentBaseInput                      // one workspace input
+	alignmentBaseExternal                   // the external reference image
+	alignmentBasePooled                     // the reference frames as a whole
+)
 
 // alignmentInputSnapshot freezes all identity-bearing state used by a worker.
 // Callers take it under inputMu before launching background alignment so row
@@ -250,9 +322,26 @@ func buildAlignmentResultRowsForStateIndices(results []mosaic.StarAlignmentResul
 		if stateIdx < 0 {
 			continue
 		}
-		rows = append(rows, alignmentResultRow{stateIdx: stateIdx, result: results[resultIndex]})
+		row := alignmentResultRow{stateIdx: stateIdx, result: results[resultIndex]}
+		row.base, row.baseStateIdx = alignmentBaseFor(results[resultIndex], stateIndices)
+		rows = append(rows, row)
 	}
 	return rows
+}
+
+// alignmentBaseFor maps a result's BaseIndex (an index into the aligned
+// input list) to the workspace input it was fitted against.
+func alignmentBaseFor(r mosaic.StarAlignmentResult, stateIndices []int) (alignmentBaseKind, int) {
+	if !r.Applied || r.AlignedVia == "" {
+		return alignmentBaseUnknown, -1
+	}
+	if r.BaseIndex < 0 || r.BaseIndex >= len(stateIndices) {
+		return alignmentBasePooled, -1
+	}
+	if idx := stateIndices[r.BaseIndex]; idx >= 0 {
+		return alignmentBaseInput, idx
+	}
+	return alignmentBaseExternal, -1
 }
 
 func bindAlignmentResultIdentities(rows []alignmentResultRow, inputs []mosaic.Input, reference mosaic.Input) {
@@ -290,7 +379,7 @@ func bindAlignmentResultSnapshot(rows []alignmentResultRow, snapshot alignmentIn
 
 func writeAlignmentCSV(w io.Writer, rows []alignmentResultRow, inputs []mosaic.Input) error {
 	cw := csv.NewWriter(w)
-	if err := cw.Write([]string{"image_name", "aligned", "message", "detected_source", "detected_reference", "matched", "accepted", "rejected", "x_rms", "y_rms", "radial_rms", "median_residual", "max_residual", "ransac_inlier_percent", "final_support", "final_support_percent", "shift_x", "shift_y", "affine_a", "affine_b", "affine_c", "affine_d", "affine_e", "affine_f"}); err != nil {
+	if err := cw.Write([]string{"image_name", "aligned", "message", "detected_source", "detected_reference", "matched", "accepted", "rejected", "x_rms", "y_rms", "radial_rms", "median_residual", "max_residual", "ransac_inlier_percent", "final_support", "final_support_percent", "shift_x", "shift_y", "affine_a", "affine_b", "affine_c", "affine_d", "affine_e", "affine_f", "exposure_group", "detector_check_stars", "detector_offset_px", "detector_refined"}); err != nil {
 		return err
 	}
 	for _, row := range rows {
@@ -308,6 +397,7 @@ func writeAlignmentCSV(w io.Writer, rows []alignmentResultRow, inputs []mosaic.I
 			fmt.Sprintf("%.6g", r.XRMS), fmt.Sprintf("%.6g", r.YRMS), fmt.Sprintf("%.6g", r.RadialRMS), fmt.Sprintf("%.6g", r.MedianError), fmt.Sprintf("%.6g", r.MaxError), fmt.Sprintf("%.4g", r.RANSACInlierPercent),
 			fmt.Sprintf("%d", r.FinalSupport), fmt.Sprintf("%.4g", r.FinalSupportPercent),
 			fmt.Sprintf("%.6g", r.OffsetX), fmt.Sprintf("%.6g", r.OffsetY), fmt.Sprintf("%.6g", r.ManualTransform.A), fmt.Sprintf("%.6g", r.ManualTransform.B), fmt.Sprintf("%.6g", r.ManualTransform.C), fmt.Sprintf("%.6g", r.ManualTransform.D), fmt.Sprintf("%.6g", r.ManualTransform.E), fmt.Sprintf("%.6g", r.ManualTransform.F),
+			r.ExposureGroup, fmt.Sprintf("%d", r.DetectorCheckStars), fmt.Sprintf("%.6g", r.DetectorOffsetPx), strconv.FormatBool(r.DetectorRefined),
 		}
 		if err := cw.Write(fields); err != nil {
 			return err

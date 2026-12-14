@@ -116,9 +116,11 @@ func WarpImageToSizeCtx(ctx context.Context, targetPixels []float32, srcWidth, s
 	if srcHeight > maxHeight {
 		srcHeight = maxHeight
 	}
-	for y := 0; y < outHeight; y++ {
+	// Rows are independent, so they are resampled in parallel. A cancelled
+	// context leaves the remaining rows zero, as the serial loop did.
+	parallelRows(0, outHeight, func(y int) {
 		if ctx.Err() != nil {
-			return out
+			return
 		}
 		for x := 0; x < outWidth; x++ {
 			srcX := t.A*float64(x) + t.B*float64(y) + t.C
@@ -151,7 +153,7 @@ func WarpImageToSizeCtx(ctx context.Context, targetPixels []float32, srcWidth, s
 			val := p00*(1-wx)*(1-wy) + p10*wx*(1-wy) + p01*(1-wx)*wy + p11*wx*wy
 			out[outIdx] = float32(val)
 		}
-	}
+	})
 	return out
 }
 

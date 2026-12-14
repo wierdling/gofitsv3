@@ -14,6 +14,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 
 	"gofitsv3/internal/debuglog"
+	"gofitsv3/internal/features"
 	"gofitsv3/internal/fitsio"
 	"gofitsv3/internal/histogram"
 	"gofitsv3/internal/models"
@@ -149,6 +150,17 @@ func (c *composeStarTreatments) geometrySource(img *models.LoadedImage) (ref *mo
 // UI thread before a render snapshot is taken. userInitiated shows errors in
 // a dialog; automatic re-preparation only records them.
 func (c *composeStarTreatments) sync(imgs []*models.LoadedImage, userInitiated bool) {
+	// With the star tools flagged off, a source's StarStretch setting loaded
+	// from a project is kept (so it is saved back) but no model is prepared
+	// or attached, so nothing renders through it.
+	if !features.Enabled(features.StarTools) {
+		for _, img := range imgs {
+			if img != nil {
+				img.StarTreatment = nil
+			}
+		}
+		return
+	}
 	var whiteningRef, geometryRef *models.LoadedImage
 	if c.whiteningRef != nil {
 		whiteningRef = c.whiteningRef()

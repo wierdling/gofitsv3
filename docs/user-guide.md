@@ -144,6 +144,7 @@ Before combining the images, they must be aligned to sub-pixel accuracy.
     * `Full Affine`: Shifts, rotates, scales, and skews. Used for complex distortions.
   * **Search Radius (Arcsec)**: The angular radius searched around WCS coordinates to match stars. **Default: 5.0**.
   * **NumRefs**: The number of initial frames used as reference templates for alignment. **Default: 1**.
+  * **Roman WFI: Align each Roman WFI exposure as one unit**: For Roman WFI inputs in the TweakReg modes, all detectors of one exposure (WFI01-WFI18) are fitted together from their pooled stars and share one correction, which is much more robust than fitting each 4088-pixel detector on its own. A detector whose own stars still disagree with its exposure by more than 0.5 px is corrected on its own, and its result row is marked "detector refined". When alignment finishes, the **Coverage** tab of the results window lists every exposure with missing, unreadable, or excluded detectors. **Default: On**.
   * **Debug Alignment**: If checked, opens a diagnostic window showing matched star vectors. **Default: Off**.
 
 ![Alignment Settings](images/screenshots/AlignmentSettings.png)
@@ -153,6 +154,15 @@ Before combining the images, they must be aligned to sub-pixel accuracy.
   2. Click on 3 to 10 clear, unsaturated stars in the main reference preview image.
   3. The software will detect their centroids and match them across all other frames.
   4. Click **Apply** to calculate the offsets.
+
+#### Reviewing Alignment Results
+When alignment finishes, the **Star Alignment Results** window sorts every frame into tabs:
+* **Failed**: frames that could not be aligned, with the reason. They cannot be applied.
+* **Needs review**: frames that aligned but show a warning sign: an estimator warning, few stars matched in the final check, support well below the rest of the run, a residual (RMS) well above the rest of the run or above 1 px, a shift or rotation unlike the other frames, a fit made through another frame with few stars, or only on the retry with the raw star catalog, or a Roman detector corrected on its own. Each line says why. These rows start **unchecked**.
+* **Succeeded**: everything else, checked, worst RMS first.
+* **Coverage** (Roman WFI only): exposures missing detectors.
+
+Click a line for its full diagnostics. Click **Review…** on the Needs review tab to step through those frames: the large view blinks the frame (at its new alignment) against the image it was aligned to over their overlap, and the nine star close-ups blink with it. If the stars stay still, click **Accept**; if they jump, click **Reject**. Either choice moves on to the next frame. Untick **Blink** and use **Flip A/B** to compare by hand. When you are done, click **Apply checked** in the results window.
 
 #### Visually Inspecting Alignment
 * **Blinker Tool**: Click **Blinker** in the upper-right menu. This opens a separate window cycling quickly through the aligned exposures. If aligned correctly, the stars should remain completely stationary. If they jump or drift, adjust your alignment settings or use manual star mode.

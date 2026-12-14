@@ -42,8 +42,8 @@ func FromRGBABytes(path string, buf []byte, width, height int, format Format, op
 	if len(buf) != width*height*4 {
 		return errors.New("buffer length mismatch")
 	}
-	img := image.NewRGBA(image.Rect(0, 0, width, height))
-	copy(img.Pix, buf)
+	// The encoder only reads the pixels, so the buffer is wrapped, not copied.
+	img := &image.RGBA{Pix: buf, Stride: 4 * width, Rect: image.Rect(0, 0, width, height)}
 	return saveImage(path, img, format, opt)
 }
 

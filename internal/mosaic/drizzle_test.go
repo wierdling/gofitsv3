@@ -136,7 +136,7 @@ func TestBuildSingleImageIdentity(t *testing.T) {
 		makeInput("ref_flc.fits", 2, 2, []float32{1, 2, 3, 4}, headerWithCRPIX(10, 10)),
 	}
 
-	result, err := Build(inputs, Options{Scale: 1})
+	result, err := Build(inputs, Options{KeepWeights: true, Scale: 1})
 	if err != nil {
 		t.Fatalf("Build returned error: %v", err)
 	}
@@ -179,7 +179,7 @@ func TestBuildAveragesOverlappingInputs(t *testing.T) {
 		makeInput("other_flc.fits", 3, 3, filledPixels(3, 3, 4), headerWithCRPIX(10, 10)),
 	}
 
-	result, err := Build(inputs, Options{Scale: 1})
+	result, err := Build(inputs, Options{KeepWeights: true, Scale: 1})
 	if err != nil {
 		t.Fatalf("Build returned error: %v", err)
 	}
@@ -202,7 +202,7 @@ func TestBuildExposureWeightingNormalizesToRate(t *testing.T) {
 	other.ExposureTime = 110
 	other.PrimaryHeader.Cards["EXPTIME"] = "110"
 
-	result, err := Build([]Input{ref, other}, Options{Scale: 1, WeightingMode: WeightExposure})
+	result, err := Build([]Input{ref, other}, Options{KeepWeights: true, Scale: 1, WeightingMode: WeightExposure})
 	if err != nil {
 		t.Fatalf("Build returned error: %v", err)
 	}
@@ -272,7 +272,7 @@ func TestBuildSkipsNaNPixels(t *testing.T) {
 		makeInput("nan_flc.fits", 2, 2, []float32{float32(math.NaN()), 3, 3, 3}, headerWithCRPIX(10, 10)),
 	}
 
-	result, err := Build(inputs, Options{Scale: 1})
+	result, err := Build(inputs, Options{KeepWeights: true, Scale: 1})
 	if err != nil {
 		t.Fatalf("Build returned error: %v", err)
 	}
@@ -581,6 +581,125 @@ func TestSortInputsByWCSDistanceKeepsSpatialLocationsTogether(t *testing.T) {
 	}
 }
 
+func TestSortInputsByWCSDistanceOrdersRomanByExposureThenDetector(t *testing.T) {
+	roman := func(exposure, detector string, crpix float64) Input {
+		h := headerWithCRPIX(crpix, crpix)
+		h.Cards["DETECTOR"] = "'" + strings.ToUpper(detector) + "'"
+		return makeInput("r01028080090010"+exposure+"001_0001_"+detector+"_f146_cal.asdf", 100, 100, nil, h)
+	}
+	// Overlapping dithers of one detector share a footprint, which the spatial
+	// grouping would pair; Roman inputs must instead run WFI01..WFI18 per exposure.
+	inputs := []Input{
+		roman("01", "wfi01", 50),
+		roman("02", "wfi01", 50),
+		roman("01", "wfi12", -50),
+		roman("02", "wfi12", -50),
+		roman("01", "wfi03", 10),
+		roman("02", "wfi03", 10),
+	}
+	statuses := make([]InputStatus, len(inputs))
+	for i := range inputs {
+		statuses[i] = InputStatus{Path: inputs[i].Path}
+	}
+
+	SortInputsByWCSDistance(inputs, statuses)
+	got := make([]string, len(inputs))
+	for i := range inputs {
+		got[i] = inputs[i].Path
+		if statuses[i].Path != inputs[i].Path {
+			t.Fatalf("status %d = %s, want it to follow input %s", i, statuses[i].Path, inputs[i].Path)
+		}
+	}
+	want := []string{
+		"r0102808009001001001_0001_wfi01_f146_cal.asdf",
+		"r0102808009001001001_0001_wfi03_f146_cal.asdf",
+		"r0102808009001001001_0001_wfi12_f146_cal.asdf",
+		"r0102808009001002001_0001_wfi01_f146_cal.asdf",
+		"r0102808009001002001_0001_wfi03_f146_cal.asdf",
+		"r0102808009001002001_0001_wfi12_f146_cal.asdf",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("sorted paths = %v, want %v", got, want)
+	}
+}
+
+func TestSortInputsByWCSDistanceOrdersRomanExposuresByDetectorOneProximity(t *testing.T) {
+	roman := func(exposure, detector string, crpix float64) Input {
+		h := headerWithCRPIX(crpix, crpix)
+		h.Cards["DETECTOR"] = "'" + strings.ToUpper(detector) + "'"
+		return makeInput("r01028080090010"+exposure+"001_0001_"+detector+"_f146_cal.asdf", 100, 100, nil, h)
+	}
+	// Reference is exposure 02 (WFI03 listed first). WFI01 of exposure 03 sits
+	// 10 px from the reference exposure's WFI01, exposure 01 sits 300 px away,
+	// and exposure 04 has no WFI01 so it cannot be placed and goes last. WFI03
+	// positions run the other way and must not affect the order.
+	inputs := []Input{
+		roman("02", "wfi03", 0),
+		roman("01", "wfi03", 5),
+		roman("01", "wfi01", 350),
+		roman("04", "wfi03", 0),
+		roman("03", "wfi03", 400),
+		roman("03", "wfi01", 60),
+		roman("02", "wfi01", 50),
+	}
+
+	SortInputsByWCSDistance(inputs, nil)
+	got := make([]string, len(inputs))
+	for i := range inputs {
+		got[i] = inputs[i].Path
+	}
+	want := []string{
+		"r0102808009001002001_0001_wfi03_f146_cal.asdf",
+		"r0102808009001002001_0001_wfi01_f146_cal.asdf",
+		"r0102808009001003001_0001_wfi01_f146_cal.asdf",
+		"r0102808009001003001_0001_wfi03_f146_cal.asdf",
+		"r0102808009001001001_0001_wfi01_f146_cal.asdf",
+		"r0102808009001001001_0001_wfi03_f146_cal.asdf",
+		"r0102808009001004001_0001_wfi03_f146_cal.asdf",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("sorted paths = %v, want %v", got, want)
+	}
+}
+
+func TestSortInputsByWCSDistanceOrdersRomanExposuresByBoresight(t *testing.T) {
+	roman := func(exposure, detector string, raV1 float64) Input {
+		h := headerWithCRPIX(50, 50)
+		h.Cards["DETECTOR"] = "'" + strings.ToUpper(detector) + "'"
+		h.Cards["RA_V1"] = strconv.FormatFloat(raV1, 'f', -1, 64)
+		h.Cards["DEC_V1"] = "-5.6"
+		return makeInput("r01083030050010"+exposure+"001_0001_"+detector+"_f062_cal.asdf", 100, 100, nil, h)
+	}
+	// No detector is shared between the reference exposure (01) and the others,
+	// as in partial downloads, so only the boresight can order them: 03 is
+	// 0.1 deg away, 02 is 0.5 deg away.
+	inputs := []Input{
+		roman("01", "wfi04", 84.0),
+		roman("02", "wfi01", 84.5),
+		roman("03", "wfi13", 84.1),
+		roman("02", "wfi02", 84.5),
+		roman("01", "wfi07", 84.0),
+		roman("03", "wfi10", 84.1),
+	}
+
+	SortInputsByWCSDistance(inputs, nil)
+	got := make([]string, len(inputs))
+	for i := range inputs {
+		got[i] = inputs[i].Path
+	}
+	want := []string{
+		"r0108303005001001001_0001_wfi04_f062_cal.asdf",
+		"r0108303005001001001_0001_wfi07_f062_cal.asdf",
+		"r0108303005001003001_0001_wfi10_f062_cal.asdf",
+		"r0108303005001003001_0001_wfi13_f062_cal.asdf",
+		"r0108303005001002001_0001_wfi01_f062_cal.asdf",
+		"r0108303005001002001_0001_wfi02_f062_cal.asdf",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("sorted paths = %v, want %v", got, want)
+	}
+}
+
 func TestPropagateSameExposureAlignment(t *testing.T) {
 	inputs := []Input{
 		{Path: "a_flc.fits", SCIExt: 1},
@@ -601,6 +720,9 @@ func TestPropagateSameExposureAlignment(t *testing.T) {
 	}
 	if results[1].OffsetX != 5 || results[1].OffsetY != -3 || !results[1].Applied || !results[1].HasManualTransform {
 		t.Fatalf("sci,2 did not inherit sibling alignment: %+v", results[1])
+	}
+	if results[1].AlignedVia != AlignedViaPropagated || results[1].BaseIndex != 0 {
+		t.Fatalf("sci,2 route %q base %d, want %q base 0", results[1].AlignedVia, results[1].BaseIndex, AlignedViaPropagated)
 	}
 	// Must not pull from a different exposure.
 	if results[1].OffsetX == 99 {

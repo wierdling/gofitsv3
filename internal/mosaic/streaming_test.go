@@ -170,7 +170,7 @@ func TestBuildReferenceOnlyContributesNoPixels(t *testing.T) {
 func TestBuildMedianModelFromFilesBandingMatches(t *testing.T) {
 	const width, height, n = 5, 7, 4
 	dir := t.TempDir()
-	paths := make([]string, n)
+	products := make([]sepProduct, n)
 	for f := 0; f < n; f++ {
 		img := make([]float32, width*height)
 		for i := range img {
@@ -185,20 +185,20 @@ func TestBuildMedianModelFromFilesBandingMatches(t *testing.T) {
 		if err := writeFloat32File(p, img); err != nil {
 			t.Fatalf("writeFloat32File: %v", err)
 		}
-		paths[f] = p
+		products[f] = sepProduct{Path: p, Box: fullOutputBox(width, height)}
 	}
 
 	saved := crModelMemBudget
 	defer func() { crModelMemBudget = saved }()
 
 	crModelMemBudget = 1 << 30 // single band
-	full, err := buildMedianModelFromFiles(paths, width, height, n, nil)
+	full, err := buildMedianModelFromFiles(products, width, height, n, nil)
 	if err != nil {
 		t.Fatalf("full-band model: %v", err)
 	}
 
 	crModelMemBudget = 1 // forces bandRows == 1
-	banded, err := buildMedianModelFromFiles(paths, width, height, n, nil)
+	banded, err := buildMedianModelFromFiles(products, width, height, n, nil)
 	if err != nil {
 		t.Fatalf("banded model: %v", err)
 	}

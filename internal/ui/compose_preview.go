@@ -12,6 +12,7 @@ import (
 	"gofitsv3/internal/fitsio"
 	"gofitsv3/internal/histogram"
 	"gofitsv3/internal/models"
+	"gofitsv3/internal/parallel"
 	"gofitsv3/internal/processing"
 )
 
@@ -57,11 +58,20 @@ func buildComposePreviewData(ctx context.Context, imgs []*models.LoadedImage, sh
 			out.Views[i] = composeViewportPreview{Image: blankImg(), StatsText: "Sky --  μ --  σ --"}
 			continue
 		}
+		// A superseded render stops between channels instead of stretching
+		// the rest for a result nobody will show.
+		if ctx.Err() != nil {
+			return out
+		}
 		channelStart := time.Now()
 		stretched, mask := processing.StretchForDisplay(imgs[i])
 		stats := histogram.Compute(stretched.Pixels)
 		sky, _ := processing.EstimateBackground(stretched.Pixels)
-		channelPixels[i] = stretched.Pixels
+		// Only the shared-scale histogram needs the stretched planes after
+		// this loop; otherwise each is released before the next channel.
+		if sharedHistScale {
+			channelPixels[i] = stretched.Pixels
+		}
 		channelStats[i] = stats
 		out.Views[i] = composeViewportPreview{
 			Image:      processing.ToGrayRGBA(stretched, mask),
@@ -96,23 +106,35 @@ func buildComposePreviewData(ctx context.Context, imgs []*models.LoadedImage, sh
 		out.Views[3] = composeViewportPreview{Image: blankImg(), StatsText: "Sky --  μ --  σ --"}
 		return out
 	}
-	buf, w, h, rgbStats := processing.ComposeRGB(ctx, imgs)
+	// The workspace compositor is the real one; the plain compose is only a
+	// fallback, so it is not run when the compositor succeeds.
+	var buf []byte
+	var w, h int
+	var rgbStats [3]histogram.Stats
+	composed := false
+	composeStart := time.Now()
 	if composeRGB != nil {
-		if altBuf, altW, altH, altStats, err := composeRGB(ctx); err == nil {
-			buf, w, h, rgbStats = altBuf, altW, altH, altStats
+		var err error
+		if buf, w, h, rgbStats, err = composeRGB(ctx); err == nil {
+			composed = true
 		} else {
 			debuglog.Log(fmt.Sprintf("buildComposePreviewData: compose failed: %v", err))
 		}
 	}
+	if !composed {
+		buf, w, h, rgbStats = processing.ComposeRGB(ctx, imgs)
+	}
+	debuglog.Log(fmt.Sprintf("buildComposePreviewData: compose took %s", time.Since(composeStart)))
 	if buf == nil {
 		out.Views[3] = composeViewportPreview{Image: blankImg(), StatsText: "Sky --  μ --  σ --"}
 		return out
 	}
 	out.RGBStats = rgbStats
+	levelsStart := time.Now()
 	buf = processing.ApplyRGBLevels(buf, levels)
 	lumaStats := histogramRGBLuminance(buf)
-	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	copy(img.Pix, buf)
+	debuglog.Log(fmt.Sprintf("buildComposePreviewData: levels and luminance took %s", time.Since(levelsStart)))
+	img := rgbaImageFromBuffer(buf, w, h)
 	out.Views[3] = composeViewportPreview{
 		Image:     img,
 		Bins:      lumaStats.Hist,
@@ -128,32 +150,68 @@ func histogramRGBLuminance(buf []byte) histogram.Stats {
 	if len(buf) == 0 {
 		return stats
 	}
-	var sum float64
-	for i := 0; i+3 < len(buf); i += 4 {
-		luma := int(math.Round(0.299*float64(buf[i]) + 0.587*float64(buf[i+1]) + 0.114*float64(buf[i+2])))
-		if luma < 0 {
-			luma = 0
-		} else if luma > 255 {
-			luma = 255
-		}
-		stats.Hist[luma]++
-		sum += float64(luma)
-		stats.Count++
-	}
-	if stats.Count == 0 {
+	pixels := len(buf) / 4
+	if pixels == 0 {
 		return stats
 	}
+	// Both passes run over fixed-size chunks and combine them in chunk
+	// order, so the result does not depend on the number of CPUs.
+	hists := make([][256]int, parallel.NumChunks(pixels))
+	parallel.Chunks(pixels, func(chunk, start, end int) {
+		h := &hists[chunk]
+		for p := start; p < end; p++ {
+			i := p * 4
+			luma := int(math.Round(0.299*float64(buf[i]) + 0.587*float64(buf[i+1]) + 0.114*float64(buf[i+2])))
+			if luma < 0 {
+				luma = 0
+			} else if luma > 255 {
+				luma = 255
+			}
+			h[luma]++
+		}
+	})
+	// The rounded luminance values are integers, so their sum is exact.
+	var sum float64
+	for c := range hists {
+		for v, n := range hists[c] {
+			stats.Hist[v] += n
+			sum += float64(v) * float64(n)
+		}
+	}
+	stats.Count = pixels
 	stats.Min = 0
 	stats.Max = 255
 	stats.Mean = sum / float64(stats.Count)
+	variances := make([]float64, len(hists))
+	parallel.Chunks(pixels, func(chunk, start, end int) {
+		var variance float64
+		for p := start; p < end; p++ {
+			i := p * 4
+			luma := 0.299*float64(buf[i]) + 0.587*float64(buf[i+1]) + 0.114*float64(buf[i+2])
+			diff := luma - stats.Mean
+			variance += diff * diff
+		}
+		variances[chunk] = variance
+	})
 	var variance float64
-	for i := 0; i+3 < len(buf); i += 4 {
-		luma := 0.299*float64(buf[i]) + 0.587*float64(buf[i+1]) + 0.114*float64(buf[i+2])
-		diff := luma - stats.Mean
-		variance += diff * diff
+	for _, v := range variances {
+		variance += v
 	}
 	stats.Std = math.Sqrt(variance / float64(stats.Count))
 	return stats
+}
+
+// rgbaImageFromBuffer wraps an RGBA byte buffer of a w x h image as an
+// image.RGBA without copying it. A buffer of another length is copied into a
+// correctly sized image, as before.
+func rgbaImageFromBuffer(buf []byte, w, h int) *image.RGBA {
+	rect := image.Rect(0, 0, w, h)
+	if w > 0 && h > 0 && len(buf) == w*h*4 {
+		return &image.RGBA{Pix: buf, Stride: 4 * w, Rect: rect}
+	}
+	img := image.NewRGBA(rect)
+	copy(img.Pix, buf)
+	return img
 }
 
 func composePixelValueAt(img *models.LoadedImage, point imagePoint) (float64, bool) {
@@ -258,26 +316,38 @@ func buildSharedScaleChannelHistograms(channelPixels [3][]float32, channelStats 
 	sharedRange := sharedMax - sharedMin
 	sharedMaxCount := 0
 	for i := 0; i < 3; i++ {
-		if len(channelPixels[i]) == 0 {
+		pixels := channelPixels[i]
+		if len(pixels) == 0 {
 			continue
 		}
-		for _, v := range channelPixels[i] {
-			fv := float64(v)
-			if math.IsNaN(fv) || math.IsInf(fv, 0) {
-				continue
+		parts := make([][256]int, parallel.NumChunks(len(pixels)))
+		parallel.Chunks(len(pixels), func(chunk, start, end int) {
+			h := &parts[chunk]
+			for _, v := range pixels[start:end] {
+				fv := float64(v)
+				if math.IsNaN(fv) || math.IsInf(fv, 0) {
+					continue
+				}
+				idx := 0
+				if sharedRange > 0 {
+					idx = int((fv - sharedMin) / sharedRange * 255.0)
+				}
+				if idx < 0 {
+					idx = 0
+				} else if idx > 255 {
+					idx = 255
+				}
+				h[idx]++
 			}
-			idx := 0
-			if sharedRange > 0 {
-				idx = int((fv - sharedMin) / sharedRange * 255.0)
+		})
+		for c := range parts {
+			for v, n := range parts[c] {
+				bins[i][v] += n
 			}
-			if idx < 0 {
-				idx = 0
-			} else if idx > 255 {
-				idx = 255
-			}
-			bins[i][idx]++
-			if bins[i][idx] > sharedMaxCount {
-				sharedMaxCount = bins[i][idx]
+		}
+		for _, n := range bins[i] {
+			if n > sharedMaxCount {
+				sharedMaxCount = n
 			}
 		}
 	}
@@ -410,9 +480,7 @@ func updatePreviews(imgs []*models.LoadedImage, views []*viewport, levels *model
 
 	rgbLevelsStart := time.Now()
 	buf = processing.ApplyRGBLevels(buf, levels)
-	img := image.NewRGBA(image.Rect(0, 0, w, h))
-
-	copy(img.Pix, buf)
+	img := rgbaImageFromBuffer(buf, w, h)
 	debuglog.Log(fmt.Sprintf("updatePreviews: RGB levels/final image took %s", time.Since(rgbLevelsStart)))
 
 	views[3].image.Image = img
@@ -453,6 +521,8 @@ type composeRenderCache struct {
 	hasAlign    bool
 	align       processing.AffineTransform
 	src         []float32
+	raw         []float32 // the channel's own pixels the warp derives from
+	treated     bool      // src was a star-treated stretch of raw
 	pixels      []float32
 	treatment   models.StretchTreatment // pixels hold a treated, already stretched warp when set
 }

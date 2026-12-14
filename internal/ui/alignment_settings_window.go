@@ -53,6 +53,9 @@ func showAlignmentSettingsDialog(win fyne.Window, current models.AlignmentSettin
 	}
 	numRefsEntry.SetText(fmt.Sprintf("%d", numRefs))
 
+	romanGroupCheck := widget.NewCheck("Align each Roman WFI exposure as one unit", nil)
+	romanGroupCheck.SetChecked(!current.AlignRomanDetectorsSeparately)
+
 	debugCheck := widget.NewCheck("Show alignment debug after each image", nil)
 	// The current catalog alignment pipeline has no diagnostics renderer. Keep
 	// the persisted field for compatibility, but never expose a switch that
@@ -67,7 +70,9 @@ func showAlignmentSettingsDialog(win fyne.Window, current models.AlignmentSettin
 			"Search Radius: TweakReg catalog matching tolerance in arcseconds (default 1.5).\n" +
 			"Num Reference Images: first N images are treated as pre-aligned references.\n" +
 			"  Each non-reference image aligns to whichever reference it overlaps.\n" +
-			"  Use 2 for a two-chip detector where each chip is loaded separately.",
+			"  Use 2 for a two-chip detector where each chip is loaded separately.\n" +
+			"Roman WFI: TweakReg modes fit each exposure's detectors (WFI01-WFI18) together\n" +
+			"  from their pooled stars, then refine a detector only if its own stars disagree.",
 	)
 	notes.TextStyle = fyne.TextStyle{Italic: true}
 	notes.Wrapping = fyne.TextWrapWord
@@ -76,6 +81,7 @@ func showAlignmentSettingsDialog(win fyne.Window, current models.AlignmentSettin
 		widget.NewFormItem("Alignment Mode", alignSelect),
 		widget.NewFormItem("Search Radius (arcsec)", searchRadiusEntry),
 		widget.NewFormItem("Num Reference Images", numRefsEntry),
+		widget.NewFormItem("Roman WFI", romanGroupCheck),
 		widget.NewFormItem("Debug", debugCheck),
 	)
 
@@ -102,8 +108,10 @@ func showAlignmentSettingsDialog(win fyne.Window, current models.AlignmentSettin
 			SearchRadiusArcsec: srVal,
 			NumRefs:            nrVal,
 			DebugAlignment:     false,
+
+			AlignRomanDetectorsSeparately: !romanGroupCheck.Checked,
 		})
 	}, win)
-	d.Resize(fyne.NewSize(700, 380))
+	d.Resize(fyne.NewSize(700, 420))
 	d.Show()
 }

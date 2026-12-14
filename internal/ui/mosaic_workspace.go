@@ -2,13 +2,14 @@ package ui
 
 import (
 	"context"
+	"gofitsv3/internal/mosaic"
+	"gofitsv3/internal/stretch"
+	"sync"
+
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/widget"
-	"gofitsv3/internal/mosaic"
-	"gofitsv3/internal/stretch"
-	"sync"
 )
 
 // mosaicWorkspace holds the shared state and widget references for the mosaic
@@ -85,6 +86,7 @@ type mosaicWorkspace struct {
 	offsetScroll     *container.Scroll
 	offsetHeader     *fyne.Container
 	saveBtn          *widget.Button
+	savePNGBtn       *widget.Button
 	sendToExamineBtn *widget.Button
 	saveOffsetsBtn   *widget.Button
 	loadOffsetsBtn   *widget.Button

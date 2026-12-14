@@ -13,8 +13,9 @@ func TestBuildMIRIArtifactMaskExcludesPixelsFromOutput(t *testing.T) {
 	input := miriTestInput("miri_cal.fits", 2, 2, []float32{10, 20, 30, 40})
 
 	result, err := Build([]Input{input}, Options{
-		Scale:    1,
-		CRMethod: CRMethodNone,
+		KeepWeights: true,
+		Scale:       1,
+		CRMethod:    CRMethodNone,
 		Skysub: SkysubOptions{
 			MIRIArtifactMask:     true,
 			MIRIArtifactMaskPath: maskPath,

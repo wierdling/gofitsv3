@@ -26,6 +26,9 @@ type overlayLayer struct {
 	win      fyne.Window
 	viewport *viewport
 	control  *models.ChannelControl
+	// previewGen supersedes in-flight background renders of this layer's
+	// window preview.
+	previewGen jobGeneration
 }
 
 // overlayLayerPalette seeds the tint of a newly added colored layer. Values are
@@ -56,7 +59,9 @@ func defaultOverlayLayerSettings(n int) models.OrangeLayerState {
 
 func normalizeComposeOverlayState(s models.OrangeLayerState, index int) models.OrangeLayerState {
 	if s.ColorR == 0 && s.ColorG == 0 && s.ColorB == 0 && s.Opacity == 0 {
+		role := s.Role
 		s = defaultOverlayLayerSettings(index)
+		s.Role = role
 	}
 	if s.BlinkID == "" {
 		s.BlinkID = fmt.Sprintf("overlay-legacy-%d", index)
@@ -78,10 +83,29 @@ func artisticComposeOverlaySource(sources []*models.LoadedImage, layer *overlayL
 	return processing.OverlayLayer{Image: sources[layer.idx], Settings: layer.settings}, true
 }
 
+// splitComposeLuminanceLayer separates the colour layers from the luminance
+// layer. The first luminance-role layer is returned as luminance; any further
+// luminance-role layer is dropped, so it is never blended as colour.
+func splitComposeLuminanceLayer(layers []*overlayLayer) (colour []*overlayLayer, luminance *overlayLayer) {
+	colour = make([]*overlayLayer, 0, len(layers))
+	for _, layer := range layers {
+		if layer == nil {
+			continue
+		}
+		if !layer.settings.IsLuminance() {
+			colour = append(colour, layer)
+		} else if luminance == nil {
+			luminance = layer
+		}
+	}
+	return colour, luminance
+}
+
 // composeOverlaySources keeps Artistic overlays on the rendered (aligned and
 // manually offset) source grid, while weighted overlays retain their optional
-// PSF-matched source grid.
+// PSF-matched source grid. Luminance layers are in neither collection.
 func composeOverlaySources(renderedSources, weightedSources []*models.LoadedImage, layers []*overlayLayer, active func(*overlayLayer) bool) (weighted, artistic []processing.OverlayLayer) {
+	layers, _ = splitComposeLuminanceLayer(layers)
 	for _, layer := range layers {
 		if layer == nil || (active != nil && !active(layer)) {
 			continue

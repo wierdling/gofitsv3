@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 
 	"gofitsv3/internal/debuglog"
+	"gofitsv3/internal/fitsio"
 	"gofitsv3/internal/processing"
 )
 
@@ -100,8 +102,8 @@ func extractStarCatalogsForAlignmentCapsCtx(ctx context.Context, inputs []Input,
 				if i < len(caps) {
 					maxStars = caps[i]
 				}
-				catalogs[i] = processing.ExtractAndLimitStars(sci, w, h,
-					alignStarThresholdSigma, alignStarMinArea, maxStars)
+				catalogs[i] = processing.ExtractAndLimitStarsWithOptions(sci, w, h,
+					alignStarThresholdSigma, alignStarMinArea, maxStars, alignStarExtractOptions(inputs[i]))
 			}
 		}()
 	}
@@ -116,6 +118,30 @@ func extractStarCatalogsForAlignmentCapsCtx(ctx context.Context, inputs []Input,
 		}
 	}
 	return catalogs, nil
+}
+
+// alignStarExtractOptions picks star-extraction filters for one input. Roman
+// WFI _cal frames are cosmic-ray cleaned by ramp fitting and their PSF is
+// undersampled at 0.11"/px (most of all in the blue filters), so the
+// compact-peak cosmic-ray tests reject nearly every real star there. A Roman
+// drizzle (TELESCOP = ROMAN, often at a coarser scale) is more undersampled
+// still and has its cosmic rays rejected by the drizzle: the tests kept only
+// 723 of 5192 stars of a 0.44"/px F062 mosaic.
+func alignStarExtractOptions(in Input) processing.StarExtractOptions {
+	return processing.StarExtractOptions{
+		UndersampledPSF: fitsio.HeaderString(in.HDU.Header, "GWCSMODEL") == "ROMAN_NATIVE_GWCS" || isRomanTelescope(in),
+	}
+}
+
+// isRomanTelescope reports whether the input's headers name the Roman
+// telescope.
+func isRomanTelescope(in Input) bool {
+	for _, h := range []fitsio.Header{in.HDU.Header, in.PrimaryHeader} {
+		if strings.EqualFold(strings.TrimSpace(fitsio.HeaderString(h, "TELESCOP")), "ROMAN") {
+			return true
+		}
+	}
+	return false
 }
 
 // frameLoadErrors reports frames whose pixels could not be read for star
@@ -172,28 +198,36 @@ func alignExtractionWorkers(inputs []Input) int {
 	workers := runtime.NumCPU()
 
 	var w, h int
+	asdf := false
 	for i := range inputs {
 		if !inputs[i].Excluded && inputs[i].HDU.Data.Width > 0 && inputs[i].HDU.Data.Height > 0 {
 			w, h = inputs[i].HDU.Data.Width, inputs[i].HDU.Data.Height
+			asdf = isASDFPath(inputs[i].Path)
 			break
 		}
 	}
-	if w > 0 && h > 0 {
-		// Catalog extraction now reads only one SCI chip plus its DQ extensions
-		// (see loadCleanedSCIForExtraction), so the transient cost per worker is
-		// roughly the SCI plane + DQ + a decode scratch buffer. ~4x the
-		// single-plane float32 size is a conservative upper bound.
-		perFrame := int64(w) * int64(h) * 4 * 4
-		if perFrame > 0 {
-			if byBudget := int(alignExtractionMemoryBudget / perFrame); byBudget < workers {
-				workers = byBudget
-			}
-		}
+	return workersForBudget(workers, alignExtractionMemoryBudget, alignExtractionFrameBytes(w, h, asdf), 1)
+}
+
+// alignExtractionFrameBytes estimates the transient memory one catalog
+// extraction worker holds for a w x h frame.
+//
+// FITS: extraction reads one SCI chip plus its DQ extensions (see
+// loadCleanedSCIForExtraction), so the cost is roughly the SCI plane, DQ and a
+// decode scratch buffer; four float32 planes is a conservative upper bound.
+//
+// ASDF: the science plane is decoded straight into its float32 slice and DQ is
+// streamed into a one-byte mask (see loadASDFPlanes), with one decompressed
+// chunk of scratch; two float32 planes covers it.
+func alignExtractionFrameBytes(w, h int, asdf bool) int64 {
+	if w <= 0 || h <= 0 {
+		return 0
 	}
-	if workers < 1 {
-		workers = 1
+	planes := int64(4)
+	if asdf {
+		planes = 2
 	}
-	return workers
+	return int64(w) * int64(h) * 4 * planes
 }
 
 // resolveFramePixels returns the SCI pixels (and optional ERR pixels) for an
@@ -220,7 +254,7 @@ func resolveFramePixels(in Input, opts Options) (sci, errPix, whtPix []float32, 
 		sci, errPix, err = opts.FrameLoader(in)
 		return sci, errPix, nil, true, err
 	}
-	sci, errPix, whtPix, err = loadFrameFromDisk(in)
+	sci, errPix, whtPix, err = loadFrameFromDisk(in, !opts.skipAux)
 	return sci, errPix, whtPix, true, err
 }
 
@@ -228,9 +262,11 @@ func resolveFramePixels(in Input, opts Options) (sci, errPix, whtPix []float32, 
 // working file) WHT pixels from its FITS file, selecting the chip matching
 // in.SCIExt and decoding only that chip (plus the DQ needed for cleaning) so
 // multi-chip exposures are not re-read in full per chip. The DQ cleaning/repair
-// is identical to a normal LoadInputsFromPath.
-func loadFrameFromDisk(in Input) (sci, errPix, whtPix []float32, err error) {
-	sci, errPix, whtPix, w, h, err := loadChipFromDisk(in, true)
+// is identical to a normal LoadInputsFromPath. With needAux false the ERR and
+// WHT planes are not decoded and are returned nil; the science pixels are the
+// same either way.
+func loadFrameFromDisk(in Input, needAux bool) (sci, errPix, whtPix []float32, err error) {
+	sci, errPix, whtPix, w, h, err := loadChipFromDisk(in, needAux)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -384,6 +420,7 @@ func inverseVarianceScale(s float32) float32 {
 func logMemStats(phase string) {
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
-	debuglog.Log(fmt.Sprintf("mem[%s]: Alloc=%dMB HeapInuse=%dMB Sys=%dMB NumGC=%d",
-		phase, m.Alloc>>20, m.HeapInuse>>20, m.Sys>>20, m.NumGC))
+	// PeakWS is the process peak working set, 0 where the platform has no probe.
+	debuglog.Log(fmt.Sprintf("mem[%s]: Alloc=%dMB HeapInuse=%dMB Sys=%dMB NumGC=%d PeakWS=%dMB",
+		phase, m.Alloc>>20, m.HeapInuse>>20, m.Sys>>20, m.NumGC, processPeakWorkingSet()>>20))
 }

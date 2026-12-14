@@ -4,12 +4,15 @@ import (
 	"fmt"
 	"image/color"
 
+	"gofitsv3/internal/features"
 	"gofitsv3/internal/models"
 	"gofitsv3/internal/processing"
 )
 
 func (ws *composeWorkspace) whiteningReference() *models.LoadedImage {
-	if !ws.starWhitening.Enabled {
+	// With the star tools flagged off, a White Stars setting loaded from a
+	// project stays in ws.starWhitening (so it is saved back) but is not applied.
+	if !ws.starWhitening.Enabled || !features.Enabled(features.StarTools) {
 		return nil
 	}
 	return whiteningReferenceImage(ws.imgs, ws.composeSourceBlinkIDs(), ws.starWhitening.ReferenceBlinkID)
@@ -40,8 +43,9 @@ func (ws *composeWorkspace) composeWeightSources() []composeWeightSource {
 	if ws.imgs[2] != nil {
 		sources = append(sources, composeWeightSourceFromImage(models.ComposeChannel3BlinkID, "Channel 3 (Red)", models.ComposeMixWeight{Red: 1}, ws.imgs[2]))
 	}
-	for _, layer := range ws.overlayLayers {
-		if layer == nil || layer.idx >= len(ws.imgs) || ws.imgs[layer.idx] == nil {
+	colourLayers, _ := splitComposeLuminanceLayer(ws.overlayLayers)
+	for _, layer := range colourLayers {
+		if layer.idx >= len(ws.imgs) || ws.imgs[layer.idx] == nil {
 			continue
 		}
 		id := layer.settings.BlinkID

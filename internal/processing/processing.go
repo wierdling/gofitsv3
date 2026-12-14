@@ -15,6 +15,7 @@ import (
 	"gofitsv3/internal/fitsio"
 	"gofitsv3/internal/histogram"
 	"gofitsv3/internal/models"
+	"gofitsv3/internal/parallel"
 	"gofitsv3/internal/render"
 	"gofitsv3/internal/stretch"
 	"gofitsv3/internal/utils"
@@ -183,20 +184,18 @@ func ComposeRGB(ctx context.Context, imgs []*models.LoadedImage) ([]byte, int, i
 	w := ref.HDU.Data.Width
 	h := ref.HDU.Data.Height
 
-	rData := stretchForReferenceGrid(ctx, imgs[2], ref)
-	if ctx.Err() != nil {
-		return nil, 0, 0, [3]histogram.Stats{}
+	// Each channel is stretched and written into its byte slot before the
+	// next is stretched, so only one stretched plane is alive at a time.
+	buf := render.NewRGBABuffer(w, h)
+	for slot, img := range []*models.LoadedImage{imgs[2], ref, imgs[0]} {
+		data := stretchForReferenceGrid(ctx, img, ref)
+		if ctx.Err() != nil {
+			return nil, 0, 0, [3]histogram.Stats{}
+		}
+		if buf != nil {
+			render.FillChannel(buf, slot, data.Pixels)
+		}
 	}
-	gData := stretchForReferenceGrid(ctx, ref, ref)
-	if ctx.Err() != nil {
-		return nil, 0, 0, [3]histogram.Stats{}
-	}
-	bData := stretchForReferenceGrid(ctx, imgs[0], ref)
-	if ctx.Err() != nil {
-		return nil, 0, 0, [3]histogram.Stats{}
-	}
-
-	buf := render.ComposeRGB(rData.Pixels, gData.Pixels, bData.Pixels, w, h, imgs[2].Mode, imgs[1].Mode, imgs[0].Mode)
 	return buf, w, h, HistogramRGB(buf)
 }
 
@@ -316,12 +315,14 @@ func Float32RGBToRGBA(rgb [3][]float32, width, height int) ([]byte, error) {
 		return nil, fmt.Errorf("invalid RGB dimensions")
 	}
 	out := make([]byte, n*4)
-	for i := 0; i < n; i++ {
-		out[i*4] = byte(utils.Clamp01(float64(rgb[0][i]))*255 + .5)
-		out[i*4+1] = byte(utils.Clamp01(float64(rgb[1][i]))*255 + .5)
-		out[i*4+2] = byte(utils.Clamp01(float64(rgb[2][i]))*255 + .5)
-		out[i*4+3] = 255
-	}
+	parallel.Range(n, func(start, end int) {
+		for i := start; i < end; i++ {
+			out[i*4] = byte(utils.Clamp01(float64(rgb[0][i]))*255 + .5)
+			out[i*4+1] = byte(utils.Clamp01(float64(rgb[1][i]))*255 + .5)
+			out[i*4+2] = byte(utils.Clamp01(float64(rgb[2][i]))*255 + .5)
+			out[i*4+3] = 255
+		}
+	})
 	return out, nil
 }
 
@@ -359,22 +360,22 @@ func blendOverlayCtx(ctx context.Context, buf []byte, overlay, ref *models.Loade
 	gTint := float64(settings.ColorG) / 255
 	bTint := float64(settings.ColorB) / 255
 
-	for i, v := range overlayData.Pixels {
-		idx := i * 4
-		if idx+2 >= len(buf) {
-			break
-		}
-		strength := utils.Clamp01(float64(v)) * opacity
-		blendChannel := func(base byte, tint float64) byte {
-			baseF := float64(base) / 255
-			layerF := strength * tint
-			out := baseF + layerF - k*baseF*layerF
-			return byte(utils.Clamp01(out)*255 + 0.5)
-		}
-		buf[idx] = blendChannel(buf[idx], rTint)
-		buf[idx+1] = blendChannel(buf[idx+1], gTint)
-		buf[idx+2] = blendChannel(buf[idx+2], bTint)
+	blendChannel := func(base byte, layerF float64) byte {
+		baseF := float64(base) / 255
+		out := baseF + layerF - k*baseF*layerF
+		return byte(utils.Clamp01(out)*255 + 0.5)
 	}
+	// Only pixels with all three color bytes inside buf are blended.
+	n := min(len(overlayData.Pixels), (len(buf)+1)/4)
+	parallel.Range(n, func(start, end int) {
+		for i := start; i < end; i++ {
+			idx := i * 4
+			strength := utils.Clamp01(float64(overlayData.Pixels[i])) * opacity
+			buf[idx] = blendChannel(buf[idx], strength*rTint)
+			buf[idx+1] = blendChannel(buf[idx+1], strength*gTint)
+			buf[idx+2] = blendChannel(buf[idx+2], strength*bTint)
+		}
+	})
 }
 
 // ComposeRGBFloat32 returns per-channel float32 pixels (values in [0,1]) for
@@ -613,71 +614,92 @@ func ApplyRGBLevels(buf []byte, levels *models.RgbLevels) []byte {
 	if buf == nil || levels == nil {
 		return buf
 	}
-	for i := 0; i+3 < len(buf); i += 4 {
-		for c := 0; c < 3; c++ {
-			val := float64(buf[i+c])
-			minV := levels.Min[c]
-			maxV := levels.Max[c]
+	// A byte has 256 possible values, so the level mapping is computed once
+	// per value and channel instead of once per pixel.
+	var lut [3][256]byte
+	for c := 0; c < 3; c++ {
+		minV := levels.Min[c]
+		maxV := levels.Max[c]
+		for v := 0; v < 256; v++ {
 			if maxV <= minV {
-				buf[i+c] = clampByte(maxV)
+				lut[c][v] = clampByte(maxV)
 				continue
 			}
+			val := float64(v)
 			if val < minV {
 				val = minV
 			}
 			if val > maxV {
 				val = maxV
 			}
-			scaled := (val - minV) / (maxV - minV) * 255
-			buf[i+c] = clampByte(scaled)
+			lut[c][v] = clampByte((val - minV) / (maxV - minV) * 255)
 		}
-		buf[i+3] = 255
 	}
+	parallel.Range(len(buf)/4, func(start, end int) {
+		for p := start; p < end; p++ {
+			i := p * 4
+			buf[i] = lut[0][buf[i]]
+			buf[i+1] = lut[1][buf[i+1]]
+			buf[i+2] = lut[2][buf[i+2]]
+			buf[i+3] = 255
+		}
+	})
 	return buf
 }
 
+// HistogramRGB returns per-channel statistics of an RGBA byte buffer. The
+// histogram is counted in parallel; mean and standard deviation are then
+// computed from the 256 bins, which is exact for the mean (integer sums) and
+// equal to the per-pixel sum up to floating-point rounding for the deviation.
 func HistogramRGB(buf []byte) [3]histogram.Stats {
 	var stats [3]histogram.Stats
-	if len(buf) == 0 {
+	pixels := len(buf) / 4
+	if pixels == 0 {
 		return stats
 	}
-	var sums [3]float64
-	var counts int
-	for i := 0; i+3 < len(buf); i += 4 {
-		r := int(buf[i])
-		g := int(buf[i+1])
-		b := int(buf[i+2])
-		stats[0].Hist[r]++
-		stats[1].Hist[g]++
-		stats[2].Hist[b]++
-		sums[0] += float64(r)
-		sums[1] += float64(g)
-		sums[2] += float64(b)
-		counts++
+	parts := make([][3][256]int, parallel.NumChunks(pixels))
+	parallel.Chunks(pixels, func(chunk, start, end int) {
+		h := &parts[chunk]
+		for p := start; p < end; p++ {
+			i := p * 4
+			h[0][buf[i]]++
+			h[1][buf[i+1]]++
+			h[2][buf[i+2]]++
+		}
+	})
+	for i := range parts {
+		for c := 0; c < 3; c++ {
+			for v, n := range parts[i][c] {
+				stats[c].Hist[v] += n
+			}
+		}
 	}
 	for c := 0; c < 3; c++ {
-		stats[c].Count = counts
+		stats[c].Count = pixels
 		stats[c].Min = 0
 		stats[c].Max = 255
-		if counts > 0 {
-			stats[c].Mean = sums[c] / float64(counts)
-		}
-	}
-	var variances [3]float64
-	for i := 0; i+3 < len(buf); i += 4 {
-		diffR := float64(buf[i]) - stats[0].Mean
-		diffG := float64(buf[i+1]) - stats[1].Mean
-		diffB := float64(buf[i+2]) - stats[2].Mean
-		variances[0] += diffR * diffR
-		variances[1] += diffG * diffG
-		variances[2] += diffB * diffB
-	}
-	for c := 0; c < 3; c++ {
-		if counts > 0 {
-			stats[c].Std = math.Sqrt(variances[c] / float64(counts))
-		}
+		stats[c].Mean, stats[c].Std = byteHistogramMoments(stats[c].Hist, pixels)
 	}
 	return stats
+}
+
+// byteHistogramMoments returns the mean and standard deviation of count byte
+// values described by their histogram.
+func byteHistogramMoments(hist [256]int, count int) (mean, std float64) {
+	if count <= 0 {
+		return 0, 0
+	}
+	var sum float64
+	for v, n := range hist {
+		sum += float64(v) * float64(n)
+	}
+	mean = sum / float64(count)
+	var variance float64
+	for v, n := range hist {
+		diff := float64(v) - mean
+		variance += diff * diff * float64(n)
+	}
+	return mean, math.Sqrt(variance / float64(count))
 }
 
 // SmartLevels returns initial stretch values for astronomical FITS data.
@@ -871,26 +893,73 @@ func AutoLevels(pixels []float32) (float64, float64) {
 
 func ToGrayRGBA(data fitsio.ImageData, mask []byte) *image.RGBA {
 	img := image.NewRGBA(image.Rect(0, 0, data.Width, data.Height))
-	for i, v := range data.Pixels {
-		idx := i * 4
-		var maskVal byte
-		if mask != nil && i < len(mask) {
-			maskVal = mask[i]
+	parallel.Range(len(data.Pixels), func(start, end int) {
+		for i := start; i < end; i++ {
+			idx := i * 4
+			var maskVal byte
+			if mask != nil && i < len(mask) {
+				maskVal = mask[i]
+			}
+			switch maskVal {
+			case 1:
+				img.Pix[idx], img.Pix[idx+1], img.Pix[idx+2] = 0, 0, 255
+			case 2:
+				img.Pix[idx], img.Pix[idx+1], img.Pix[idx+2] = 0, 255, 0
+			case 3:
+				img.Pix[idx], img.Pix[idx+1], img.Pix[idx+2] = 255, 0, 0
+			default:
+				b := byte(utils.Clamp01(float64(data.Pixels[i])) * 255)
+				img.Pix[idx], img.Pix[idx+1], img.Pix[idx+2] = b, b, b
+			}
+			img.Pix[idx+3] = 255
 		}
-		switch maskVal {
-		case 1:
-			img.Pix[idx], img.Pix[idx+1], img.Pix[idx+2] = 0, 0, 255
-		case 2:
-			img.Pix[idx], img.Pix[idx+1], img.Pix[idx+2] = 0, 255, 0
-		case 3:
-			img.Pix[idx], img.Pix[idx+1], img.Pix[idx+2] = 255, 0, 0
-		default:
-			b := byte(utils.Clamp01(float64(v)) * 255)
-			img.Pix[idx], img.Pix[idx+1], img.Pix[idx+2] = b, b, b
-		}
-		img.Pix[idx+3] = 255
-	}
+	})
 	return img
+}
+
+// StretchToGrayRGBA renders img to a gray RGBA image with the same bytes as
+// ApplyStretchParallel followed by ToGrayRGBA, but without the intermediate
+// float32 copy of the image: each pixel is stretched and written straight to
+// the RGBA buffer. Clip overlays and histogram equalization need the whole
+// stretched image, so those take the two-step path.
+func StretchToGrayRGBA(img *models.LoadedImage) *image.RGBA {
+	if img.ShowClip || img.Mode == stretch.HistEq {
+		stretched, mask := ApplyStretchParallel(img)
+		return ToGrayRGBA(stretched, mask)
+	}
+	data := img.HDU.Data
+	width, height := data.Width, data.Height
+	out := image.NewRGBA(image.Rect(0, 0, width, height))
+	if width <= 0 || height <= 0 {
+		return out
+	}
+	scalar := stretch.NewScalar(img.StretchParams())
+	parallelRows(0, height, func(y int) {
+		start := y * width
+		if start >= len(data.Pixels) {
+			return
+		}
+		row := data.Pixels[start:min(start+width, len(data.Pixels))]
+		pix := out.Pix[start*4:]
+		for x, raw := range row {
+			var result float64
+			if v := float64(raw); !math.IsNaN(v) && !math.IsInf(v, 0) {
+				result = scalar.Eval(v)
+				if math.IsNaN(result) || math.IsInf(result, 0) || result < 0 {
+					result = 0
+				}
+				if result > 1.0 {
+					result = 1.0
+				}
+			}
+			// The float32 round trip matches the stretched image the
+			// two-step path stores before converting to bytes.
+			b := byte(utils.Clamp01(float64(float32(result))) * 255)
+			idx := x * 4
+			pix[idx], pix[idx+1], pix[idx+2], pix[idx+3] = b, b, b, 255
+		}
+	})
+	return out
 }
 
 func FlipImageData(data fitsio.ImageData) fitsio.ImageData {
@@ -936,11 +1005,14 @@ func RotateImageData90CW(data fitsio.ImageData) fitsio.ImageData {
 		return data
 	}
 	out := make([]float32, w*h)
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			out[x*h+(h-1-y)] = data.Pixels[y*w+x]
+	// Iterate output rows: each worker then writes one contiguous row and
+	// rows never overlap. Output row x holds source column x, bottom to top.
+	parallelRows(0, w, func(x int) {
+		row := out[x*h : (x+1)*h]
+		for y := 0; y < h; y++ {
+			row[h-1-y] = data.Pixels[y*w+x]
 		}
-	}
+	})
 	data.Width, data.Height = h, w
 	data.Pixels = out
 	return data
@@ -953,7 +1025,7 @@ func ResizeChannel(pixels []float32, oldW, oldH, newW, newH int) []float32 {
 	out := make([]float32, newW*newH)
 	xRatio := float64(oldW) / float64(newW)
 	yRatio := float64(oldH) / float64(newH)
-	for y := 0; y < newH; y++ {
+	parallelRows(0, newH, func(y int) {
 		for x := 0; x < newW; x++ {
 			px := float64(x) * xRatio
 			py := float64(y) * yRatio
@@ -984,7 +1056,7 @@ func ResizeChannel(pixels []float32, oldW, oldH, newW, newH int) []float32 {
 			}
 			out[y*newW+x] = float32(a*(1-xDiff)*(1-yDiff) + b*xDiff*(1-yDiff) + c*(1-xDiff)*yDiff + d*xDiff*yDiff)
 		}
-	}
+	})
 	return out
 }
 

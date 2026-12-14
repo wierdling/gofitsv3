@@ -67,48 +67,44 @@ func SolveTransformationRANSACWithInliers(pairs []MatchedPair, iterations int, t
 
 	rng := rand.New(rand.NewSource(deterministicSeed(pairs)))
 	thresholdSq := threshold * threshold
-	var bestInliers []MatchedPair
+	var bestTransform AffineTransform
 	maxInlierCount := 0
 	bestInlierSSE := math.Inf(1)
+	required := iterations
 
-	for i := 0; i < iterations; i++ {
-		// 1. Pick 3 random distinct pairs
-		sample := getThreeRandomPairs(pairs, rng)
-
-		// 2. Solve the matrix for just these 3 pairs
-		transform, err := solveLeastSquares(sample)
-		if err != nil {
-			continue // Collinear points might cause a singular matrix
+	for i := 0; i < iterations && i < required; i++ {
+		// 1. Pick 3 random distinct pairs and solve the exact affine through
+		// them (collinear samples have none).
+		a, b, c := randomDistinct3(rng, n)
+		transform, ok := solveAffineThreePoints(pairs[a], pairs[b], pairs[c])
+		if !ok {
+			continue
 		}
 
-		// 3. Test all points against this transformation
-		var currentInliers []MatchedPair
+		// 2. Score all points against this transformation: inlier count and
+		// inlier residual (squared distances avoid a Sqrt per point).
+		count := 0
 		currentSSE := 0.0
 		for _, p := range pairs {
-			// Predict where the Reference point lands in the Target image
-			predX := transform.A*p.RefX + transform.B*p.RefY + transform.C
-			predY := transform.D*p.RefX + transform.E*p.RefY + transform.F
-
-			// Squared Euclidean distance error (avoids a Sqrt per point)
-			dx := predX - p.TargetX
-			dy := predY - p.TargetY
-			distSq := dx*dx + dy*dy
-
-			if distSq <= thresholdSq {
-				currentInliers = append(currentInliers, p)
+			dx := transform.A*p.RefX + transform.B*p.RefY + transform.C - p.TargetX
+			dy := transform.D*p.RefX + transform.E*p.RefY + transform.F - p.TargetY
+			if distSq := dx*dx + dy*dy; distSq <= thresholdSq {
+				count++
 				currentSSE += distSq
 			}
 		}
 
-		// 4. Keep the model with the most inliers, breaking ties on the lower
+		// 3. Keep the model with the most inliers, breaking ties on the lower
 		// inlier residual (SSE). Without the tie-break the first equally-supported
 		// model found wins, which is deterministic but not necessarily the best
 		// geometric fit; preferring lower SSE picks the tightest consensus.
-		if len(currentInliers) > maxInlierCount ||
-			(len(currentInliers) == maxInlierCount && currentSSE < bestInlierSSE) {
-			maxInlierCount = len(currentInliers)
+		if count > maxInlierCount || (count == maxInlierCount && currentSSE < bestInlierSSE) {
+			if count > maxInlierCount {
+				required = ransacRequiredIterations(count, n, 3)
+			}
+			maxInlierCount = count
 			bestInlierSSE = currentSSE
-			bestInliers = currentInliers
+			bestTransform = transform
 		}
 	}
 
@@ -116,9 +112,69 @@ func SolveTransformationRANSACWithInliers(pairs []MatchedPair, iterations int, t
 		return AffineTransform{}, nil, errors.New("RANSAC failed to find a valid consensus model")
 	}
 
-	// 5. Final Least Squares solve using ONLY the confirmed inliers
+	// 4. Final Least Squares solve using ONLY the confirmed inliers, collected
+	// once for the winning model with the same test used while scoring.
+	bestInliers := make([]MatchedPair, 0, maxInlierCount)
+	for _, p := range pairs {
+		dx := bestTransform.A*p.RefX + bestTransform.B*p.RefY + bestTransform.C - p.TargetX
+		dy := bestTransform.D*p.RefX + bestTransform.E*p.RefY + bestTransform.F - p.TargetY
+		if dx*dx+dy*dy <= thresholdSq {
+			bestInliers = append(bestInliers, p)
+		}
+	}
 	t, err := solveLeastSquares(bestInliers)
 	return t, bestInliers, err
+}
+
+// ransacMinIterations is the fewest samples drawn before adaptive stopping,
+// and ransacConfidence the probability that at least one sample was drawn
+// entirely from the best consensus found so far.
+const (
+	ransacMinIterations = 100
+	ransacConfidence    = 0.99999
+)
+
+// ransacRequiredIterations returns how many samples of size k must be drawn
+// so that, with inlier fraction inliers/n, one all-inlier sample has been
+// seen with probability ransacConfidence (the standard adaptive RANSAC
+// bound), never fewer than ransacMinIterations.
+func ransacRequiredIterations(inliers, n, k int) int {
+	w := float64(inliers) / float64(n)
+	pAll := math.Pow(w, float64(k))
+	if pAll >= 1 {
+		return ransacMinIterations
+	}
+	if pAll <= 0 {
+		return math.MaxInt32
+	}
+	need := math.Ceil(math.Log(1-ransacConfidence) / math.Log(1-pAll))
+	if need > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return max(ransacMinIterations, int(need))
+}
+
+// solveAffineThreePoints returns the exact affine mapping three reference
+// points onto their targets, or ok=false for (near-)collinear points.
+func solveAffineThreePoints(p0, p1, p2 MatchedPair) (AffineTransform, bool) {
+	dx1, dy1 := p1.RefX-p0.RefX, p1.RefY-p0.RefY
+	dx2, dy2 := p2.RefX-p0.RefX, p2.RefY-p0.RefY
+	det := dx1*dy2 - dx2*dy1
+	span := math.Abs(dx1) + math.Abs(dy1) + math.Abs(dx2) + math.Abs(dy2)
+	if !(math.Abs(det) > 1e-9*span*span) {
+		return AffineTransform{}, false
+	}
+	du1, du2 := p1.TargetX-p0.TargetX, p2.TargetX-p0.TargetX
+	dv1, dv2 := p1.TargetY-p0.TargetY, p2.TargetY-p0.TargetY
+	t := AffineTransform{
+		A: (du1*dy2 - du2*dy1) / det,
+		B: (dx1*du2 - dx2*du1) / det,
+		D: (dv1*dy2 - dv2*dy1) / det,
+		E: (dx1*dv2 - dx2*dv1) / det,
+	}
+	t.C = p0.TargetX - t.A*p0.RefX - t.B*p0.RefY
+	t.F = p0.TargetY - t.D*p0.RefX - t.E*p0.RefY
+	return t, true
 }
 
 // solveLeastSquares is your original gonum solver, extracted into a private helper.
@@ -191,12 +247,13 @@ func SolveRScaleTransformationRANSACWithInliers(pairs []MatchedPair, iterations 
 	bestInlierSSE := math.Inf(1)
 
 	for i := 0; i < iterations; i++ {
-		sample := getRandomPairs(pairs, rng, 2)
-		if isDegenerateRScaleSample(sample) {
+		a, b := randomDistinct2(rng, n)
+		sample := [2]MatchedPair{pairs[a], pairs[b]}
+		if isDegenerateRScaleSample(sample[:]) {
 			continue
 		}
 
-		transform, err := solveRScaleLeastSquares(sample)
+		transform, err := solveRScaleLeastSquares(sample[:])
 		if err != nil {
 			continue
 		}
@@ -326,18 +383,22 @@ func solveRScaleLeastSquares(pairs []MatchedPair) (AffineTransform, error) {
 	}, nil
 }
 
-func getThreeRandomPairs(pairs []MatchedPair, rng *rand.Rand) []MatchedPair {
-	n := len(pairs)
-	indices := rng.Perm(n)[:3]
-	return []MatchedPair{pairs[indices[0]], pairs[indices[1]], pairs[indices[2]]}
+// randomDistinct2 and randomDistinct3 draw distinct indices in [0, n) by
+// rejection: O(1) per sample, where rand.Perm(n) cost O(n) work and memory.
+func randomDistinct2(rng *rand.Rand, n int) (int, int) {
+	a := rng.Intn(n)
+	b := rng.Intn(n - 1)
+	if b >= a {
+		b++
+	}
+	return a, b
 }
 
-func getRandomPairs(pairs []MatchedPair, rng *rand.Rand, count int) []MatchedPair {
-	n := len(pairs)
-	indices := rng.Perm(n)[:count]
-	out := make([]MatchedPair, count)
-	for i, idx := range indices {
-		out[i] = pairs[idx]
+func randomDistinct3(rng *rand.Rand, n int) (int, int, int) {
+	a, b := randomDistinct2(rng, n)
+	c := rng.Intn(n)
+	for c == a || c == b {
+		c = rng.Intn(n)
 	}
-	return out
+	return a, b, c
 }

@@ -4,11 +4,9 @@ import (
 	"bufio"
 	"encoding/binary"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"sync/atomic"
 
@@ -81,13 +79,33 @@ func buildCRMasksDrizzle(
 	}
 	defer os.RemoveAll(tmpDir)
 
-	paths := make([]string, n)
+	products := make([]sepProduct, n)
 	progressStage := crPreparationProgressStage(planned, dataPlanned)
 
 	// ---- Phase 1: separate drizzle to temp files ----
 	logMemStats("CR sep-drizzle start")
-	sepWorkers := sepConcurrency(width, height)
+	// Each frame is drizzled into, and stored as, only the part of the canvas
+	// it can reach. For a mosaic much larger than one detector this removes
+	// nearly all of the scratch I/O and lets several frames run at once.
+	var maxBox, maxFrame int64
+	parallelFor(n, cpuWorkers(), func(slot int) {
+		p := &planned[dataPlanned[slot]]
+		margin := kernelFootprintMargin(inputDropSize(*p, scale, opts.PixFrac))
+		products[slot].Box = sourceRowsOutputBox(p, 0, p.input.HDU.Data.Height, width, height, minX, minY, scale, margin)
+	})
+	for slot, pi := range dataPlanned {
+		if px := products[slot].Box.pixels(); px > maxBox {
+			maxBox = px
+		}
+		if px := int64(planned[pi].input.HDU.Data.Width) * int64(planned[pi].input.HDU.Data.Height); px > maxFrame {
+			maxFrame = px
+		}
+	}
+	memBudget := crWorkerMemBudget(width, height)
+	sepWorkers := sepConcurrency(memBudget, maxBox, maxFrame)
 	debuglog.Log(fmt.Sprintf("buildCRMasksDrizzle: sep pass, %d frames, %d workers", n, sepWorkers))
+	sepStart := stageStart()
+	sepOpts := opts.withoutAuxPlanes() // the separate drizzle reads science pixels only
 	var sepWG sync.WaitGroup
 	sepSem := make(chan struct{}, sepWorkers)
 	var sepErr firstError
@@ -102,20 +120,25 @@ func buildCRMasksDrizzle(
 		go func(slot, pi int) {
 			defer sepWG.Done()
 			defer func() { <-sepSem }()
-			pixels, _, _, perr := prepareFramePixels(planned[pi], opts, skyOffsets[pi], skyPlanes[pi])
+			// The grid is used by this frame's sky plane, drizzle and (rebuilt in
+			// phase 3) blot, so the separate drizzle and the blot agree.
+			p := planned[pi].withPixelMapGrid()
+			pixels, _, _, perr := prepareFramePixels(p, sepOpts, skyOffsets[pi], skyPlanes[pi])
 			if perr != nil {
 				sepErr.Store(fmt.Errorf("load frame %s: %w", InputKey(planned[pi].input), perr))
 				return
 			}
-			sep := drizzleSepFrame(planned[pi], pixels, width, height, minX, minY, scale,
+			sep := drizzleSepFrame(p, pixels, products[slot].Box, minX, minY, scale,
 				inputDropSize(planned[pi], scale, opts.PixFrac), opts.SepKernel, opts.WeightingMode)
 			pixels = nil
-			path := fmt.Sprintf("%s/sep_%03d.f32", tmpDir, slot)
-			if werr := writeFloat32File(path, sep.Image); werr != nil {
-				sepErr.Store(fmt.Errorf("write sep temp %s: %w", InputKey(planned[pi].input), werr))
-				return
+			if !sep.Box.empty() {
+				path := fmt.Sprintf("%s/sep_%03d.f32", tmpDir, slot)
+				if werr := writeFloat32File(path, sep.Image); werr != nil {
+					sepErr.Store(fmt.Errorf("write sep temp %s: %w", InputKey(planned[pi].input), werr))
+					return
+				}
+				products[slot].Path = path
 			}
-			paths[slot] = path
 			done := atomic.AddInt32(&sepDone, 1)
 			opts.reportProgress(progressStage, int(done), n)
 		}(slot, pi)
@@ -129,15 +152,21 @@ func buildCRMasksDrizzle(
 		return nil, err
 	}
 
+	logStage("CR separate drizzle", sepStart, n, sepWorkers)
+
 	// ---- Phase 2: streamed median model ----
 	logMemStats("CR median-model start")
+	modelStart := stageStart()
 	debuglog.Log("buildCRMasksDrizzle: building median model from temp files")
-	model, err := buildMedianModelFromFiles(paths, width, height, n, func() bool { return opts.cancelled() != nil })
+	model, err := buildMedianModelFromFiles(products, width, height, n, func() bool { return opts.cancelled() != nil })
 	if err != nil {
 		return nil, err
 	}
 
+	logStage("CR median model", modelStart, n, cpuWorkers())
+
 	// ---- Phase 3: per-frame CR masks against the model ----
+	maskStart := stageStart()
 	logMemStats("CR mask start")
 	crSeedSNR := opts.CRSeedSNR
 	if crSeedSNR <= 0 {
@@ -154,7 +183,19 @@ func buildCRMasksDrizzle(
 
 	masks := make([]BitMask, n)
 	var maskWG sync.WaitGroup
-	maskSem := make(chan struct{}, maskConcurrency())
+	// normalizedPixelsForWeighting copies a frame only when the weighting mode
+	// needs a rate and the frame is not one already.
+	normalizedCopies := false
+	if opts.WeightingMode == WeightExposure || opts.WeightingMode == WeightERR {
+		for _, pi := range dataPlanned {
+			if !framePixelsAreRate(planned[pi].input) {
+				normalizedCopies = true
+				break
+			}
+		}
+	}
+	maskWorkers := maskConcurrency(memBudget, maxFrame, normalizedCopies)
+	maskSem := make(chan struct{}, maskWorkers)
 	var maskErr firstError
 	for slot, pi := range dataPlanned {
 		if err := opts.cancelled(); err != nil {
@@ -166,7 +207,8 @@ func buildCRMasksDrizzle(
 		go func(slot, pi int) {
 			defer maskWG.Done()
 			defer func() { <-maskSem }()
-			pixels, errPix, _, perr := prepareFramePixels(planned[pi], opts, skyOffsets[pi], skyPlanes[pi])
+			pcopy := planned[pi].withPixelMapGrid()
+			pixels, errPix, _, perr := prepareFramePixels(pcopy, opts, skyOffsets[pi], skyPlanes[pi])
 			if perr != nil {
 				maskErr.Store(fmt.Errorf("reload frame %s: %w", InputKey(planned[pi].input), perr))
 				return
@@ -187,7 +229,6 @@ func buildCRMasksDrizzle(
 			if ierr != nil {
 				refToSource = processing.IdentityTransform()
 			}
-			pcopy := planned[pi]
 			fi := processing.FrameInfo{
 				Pixels:      crPixels,
 				Noise:       crNoise,
@@ -219,6 +260,7 @@ func buildCRMasksDrizzle(
 	if err := opts.cancelled(); err != nil {
 		return nil, err
 	}
+	logStage("CR masks", maskStart, n, maskWorkers)
 	logMemStats("CR mask done")
 	return masks, nil
 }
@@ -261,135 +303,214 @@ func crTempBaseDir(planned []plannedInput, dataPlanned []int) string {
 	return os.TempDir()
 }
 
-// sepConcurrency picks how many separate-drizzle frames to process at once. Each
-// holds two output-size float32 buffers, so for large output canvases this drops
-// to one worker to keep peak memory bounded.
-func sepConcurrency(width, height int) int {
-	workers := 2
-	if cpu := runtime.NumCPU(); cpu < workers {
-		workers = cpu
+// crWorkerMemFloor is the least memory the concurrent CR passes may plan for.
+// It is a var so tests can shrink it.
+var crWorkerMemFloor int64 = 2 << 30 // 2 GiB
+
+// crWorkerMemBudget is the transient memory the concurrent CR passes may plan
+// for: the size of the two output accumulators the final pass allocates
+// afterwards (so the CR passes do not raise the build's peak), and at least
+// crWorkerMemFloor.
+func crWorkerMemBudget(width, height int) int64 {
+	budget := 2 * int64(width) * int64(height) * 4
+	if budget < crWorkerMemFloor {
+		budget = crWorkerMemFloor
 	}
-	if width > 0 && height > 0 {
-		imgBytes := int64(width) * int64(height) * 4
-		if imgBytes > 0 {
-			if max := int((512 << 20) / (2 * imgBytes)); max < workers {
-				workers = max
-			}
-		}
-	}
-	if workers < 1 {
-		workers = 1
-	}
-	return workers
+	return budget
+}
+
+// sepConcurrency picks how many separate-drizzle frames to process at once.
+// Each worker holds two box-size float32 accumulators plus the loaded frame
+// (science and a decode scratch plane; ERR is not loaded in this pass).
+func sepConcurrency(budget, boxPixels, framePixels int64) int {
+	perWorker := 2*4*boxPixels + 2*4*framePixels
+	return workersForBudget(cpuWorkers(), budget, perWorker, 1)
 }
 
 // maskConcurrency bounds the per-frame CR mask pass. Each worker holds a few
-// input-frame-size arrays (pixels, normalized copy, blotted model), which are far
-// smaller than output-size buffers.
-func maskConcurrency() int {
-	workers := runtime.NumCPU()
-	if workers > 4 {
-		workers = 4
+// input-frame-size arrays: science, ERR, the blotted model, the excess map
+// and a decode scratch plane (4 bytes per pixel each) plus the one-byte mask,
+// 21 bytes per pixel. Frames that are not already a rate also hold normalized
+// copies of science and ERR (8 more bytes per pixel). It never drops below the
+// earlier fixed limit of four workers.
+func maskConcurrency(budget, framePixels int64, normalizedCopies bool) int {
+	perPixel := int64(21)
+	if normalizedCopies {
+		perPixel += 8
 	}
-	if workers < 1 {
-		workers = 1
-	}
-	return workers
+	return workersForBudget(cpuWorkers(), budget, perPixel*framePixels, 4)
 }
 
-// buildMedianModelFromFiles streams the per-frame separate-drizzle temp files in
-// horizontal row bands and minmed/median-combines them into a single model image.
-// Uncovered pixels are written as NaN and ignored. n is the original frame count
-// (used for the minmed-vs-median threshold), matching the in-memory path.
-func buildMedianModelFromFiles(paths []string, width, height, n int, cancel func() bool) ([]float32, error) {
-	model := make([]float32, width*height)
+// sepProduct is one frame's separate-drizzle product on disk: the pixels of
+// Box, row-major little-endian float32. An empty Path means the frame has no
+// product (it does not reach the canvas).
+type sepProduct struct {
+	Path string
+	Box  outputBox
+}
 
-	files := make([]*os.File, len(paths))
-	active := 0
-	closeAll := func() {
-		for _, f := range files {
-			if f != nil {
-				f.Close()
+// medianSource is an open separate-drizzle product plus the rows of it that
+// are currently loaded.
+type medianSource struct {
+	f       *os.File
+	box     outputBox
+	buf     []float32
+	bufY0   int // first canvas row held in buf
+	bufRows int
+}
+
+// medianBandRows picks how many canvas rows starting at startRow to combine at
+// once, so the rows loaded from the products that overlap the band stay under
+// crModelMemBudget.
+func medianBandRows(sources []medianSource, startRow, height int) int {
+	rows := height - startRow
+	for rows > 1 {
+		var bytes int64
+		for i := range sources {
+			b := sources[i].box
+			lo, hi := max(startRow, b.Y0), min(startRow+rows, b.Y0+b.H)
+			if hi > lo {
+				bytes += int64(hi-lo) * int64(b.W) * 4
 			}
 		}
+		if bytes <= crModelMemBudget {
+			break
+		}
+		rows /= 2
 	}
-	for i, p := range paths {
-		if p == "" {
+	return rows
+}
+
+// buildMedianModelFromFiles streams the per-frame separate-drizzle products in
+// horizontal row bands and minmed/median-combines them into a single model
+// image. Each band reads and visits only the products whose box overlaps it,
+// and the band's rows are combined on all CPUs. Uncovered pixels are NaN and
+// ignored. n is the original frame count (used for the minmed-vs-median
+// threshold), matching the in-memory path.
+func buildMedianModelFromFiles(products []sepProduct, width, height, n int, cancel func() bool) ([]float32, error) {
+	model := make([]float32, width*height)
+	nan := float32(math.NaN())
+	for i := range model {
+		model[i] = nan
+	}
+
+	sources := make([]medianSource, 0, len(products))
+	defer func() {
+		for i := range sources {
+			sources[i].f.Close()
+		}
+	}()
+	for _, p := range products {
+		if p.Path == "" || p.Box.empty() {
 			continue
 		}
-		f, err := os.Open(p)
+		b := p.Box
+		if b.X0 < 0 || b.Y0 < 0 || b.X0+b.W > width || b.Y0+b.H > height {
+			return nil, fmt.Errorf("sep product %s: box %+v outside %dx%d canvas", p.Path, b, width, height)
+		}
+		f, err := os.Open(p.Path)
 		if err != nil {
-			closeAll()
-			return nil, fmt.Errorf("open sep temp %s: %w", p, err)
+			return nil, fmt.Errorf("open sep temp %s: %w", p.Path, err)
 		}
-		files[i] = f
-		active++
+		sources = append(sources, medianSource{f: f, box: b})
 	}
-	defer closeAll()
-	if active == 0 {
-		// No frames contributed; leave model as NaN so nothing is flagged.
-		for i := range model {
-			model[i] = float32(math.NaN())
-		}
+	if len(sources) == 0 {
+		// No frames contributed; the model stays NaN so nothing is flagged.
 		return model, nil
 	}
+	debuglog.Log(fmt.Sprintf("buildMedianModelFromFiles: %d active frames, canvas %dx%d", len(sources), width, height))
 
-	bandRows := height
-	if active > 0 && width > 0 {
-		bandBytes := int64(active) * int64(width) * 4
-		if bandBytes > 0 {
-			bandRows = int(crModelMemBudget / bandBytes)
-		}
-	}
-	if bandRows < 1 {
-		bandRows = 1
-	}
-	if bandRows > height {
-		bandRows = height
-	}
-	debuglog.Log(fmt.Sprintf("buildMedianModelFromFiles: %d active frames, bandRows=%d/%d", active, bandRows, height))
-
-	bufs := make([][]float32, len(files))
-	for i, f := range files {
-		if f != nil {
-			bufs[i] = make([]float32, bandRows*width)
-		}
-	}
-	vals := make([]float32, 0, active)
-
-	for startRow := 0; startRow < height; startRow += bandRows {
+	workers := cpuWorkers()
+	var scratch []byte
+	active := make([]*medianSource, 0, len(sources))
+	for startRow := 0; startRow < height; {
 		if cancel != nil && cancel() {
 			return nil, ErrCancelled
 		}
-		rows := bandRows
-		if startRow+rows > height {
-			rows = height - startRow
-		}
-		count := rows * width
-		for i, f := range files {
-			if f == nil {
+		rows := medianBandRows(sources, startRow, height)
+		endRow := startRow + rows
+
+		active = active[:0]
+		for i := range sources {
+			s := &sources[i]
+			lo, hi := max(startRow, s.box.Y0), min(endRow, s.box.Y0+s.box.H)
+			if hi <= lo {
+				s.bufRows = 0
 				continue
 			}
-			if err := readFloat32At(f, int64(startRow)*int64(width)*4, bufs[i][:count]); err != nil {
+			count := (hi - lo) * s.box.W
+			if cap(s.buf) < count {
+				s.buf = make([]float32, count)
+			}
+			s.buf = s.buf[:count]
+			off := int64(lo-s.box.Y0) * int64(s.box.W) * 4
+			var err error
+			if scratch, err = readFloat32Into(s.f, off, s.buf, scratch); err != nil {
 				return nil, fmt.Errorf("read sep band: %w", err)
 			}
+			s.bufY0, s.bufRows = lo, hi-lo
+			active = append(active, s)
 		}
-		base := startRow * width
-		for r := 0; r < count; r++ {
-			vals = vals[:0]
-			for i, f := range files {
-				if f == nil {
-					continue
-				}
-				v := bufs[i][r]
-				if isFinite32(v) {
-					vals = append(vals, v)
-				}
+		if len(active) > 0 {
+			combineMedianBand(model, width, startRow, endRow, active, n, workers)
+		}
+		// Rows a later band no longer needs are dropped with the source buffer
+		// only when the source is finished, keeping reallocation rare.
+		for i := range sources {
+			if s := &sources[i]; s.box.Y0+s.box.H <= endRow {
+				s.buf = nil
 			}
-			model[base+r] = combineMinMed(vals, n)
 		}
+		startRow = endRow
 	}
 	return model, nil
+}
+
+// combineMedianBand fills model rows [startRow, endRow) from the loaded rows
+// of the active sources, splitting the rows across workers.
+func combineMedianBand(model []float32, width, startRow, endRow int, active []*medianSource, n, workers int) {
+	const chunk = 8 // rows handed to a worker at a time
+	chunks := (endRow - startRow + chunk - 1) / chunk
+	type scratch struct {
+		vals []float32
+		row  []*medianSource
+	}
+	pool := sync.Pool{New: func() any {
+		return &scratch{vals: make([]float32, 0, len(active)), row: make([]*medianSource, 0, len(active))}
+	}}
+	parallelFor(chunks, workers, func(c int) {
+		sc := pool.Get().(*scratch)
+		defer pool.Put(sc)
+		y0 := startRow + c*chunk
+		y1 := min(y0+chunk, endRow)
+		for y := y0; y < y1; y++ {
+			sc.row = sc.row[:0]
+			xLo, xHi := width, 0
+			for _, s := range active {
+				if y < s.bufY0 || y >= s.bufY0+s.bufRows {
+					continue
+				}
+				sc.row = append(sc.row, s)
+				xLo, xHi = min(xLo, s.box.X0), max(xHi, s.box.X0+s.box.W)
+			}
+			base := y * width
+			for x := xLo; x < xHi; x++ {
+				vals := sc.vals[:0]
+				for _, s := range sc.row {
+					dx := x - s.box.X0
+					if dx < 0 || dx >= s.box.W {
+						continue
+					}
+					if v := s.buf[(y-s.bufY0)*s.box.W+dx]; isFinite32(v) {
+						vals = append(vals, v)
+					}
+				}
+				if len(vals) > 0 {
+					model[base+x] = combineMinMed(vals, n)
+				}
+			}
+		}
+	})
 }
 
 // combineMinMed sorts vals in place (small n, insertion sort) and returns the
@@ -451,24 +572,27 @@ func writeFloat32File(path string, data []float32) error {
 
 // readFloat32At reads len(dst) little-endian float32 values starting at byteOff.
 func readFloat32At(f *os.File, byteOff int64, dst []float32) error {
-	if _, err := f.Seek(byteOff, io.SeekStart); err != nil {
-		return err
+	_, err := readFloat32Into(f, byteOff, dst, nil)
+	return err
+}
+
+// readFloat32Into reads len(dst) little-endian float32 values starting at
+// byteOff with positioned reads, using scratch as the byte buffer. It returns
+// the (possibly grown) scratch buffer for reuse by the next call.
+func readFloat32Into(f *os.File, byteOff int64, dst []float32, scratch []byte) ([]byte, error) {
+	const chunk = 1 << 18 // values per read: 1 MiB
+	if need := min(len(dst), chunk) * 4; cap(scratch) < need {
+		scratch = make([]byte, need)
 	}
-	br := bufio.NewReaderSize(f, 1<<20)
-	const chunk = 8192
-	buf := make([]byte, chunk*4)
 	for i := 0; i < len(dst); i += chunk {
-		end := i + chunk
-		if end > len(dst) {
-			end = len(dst)
-		}
-		b := buf[:(end-i)*4]
-		if _, err := io.ReadFull(br, b); err != nil {
-			return err
+		end := min(i+chunk, len(dst))
+		b := scratch[:(end-i)*4]
+		if _, err := f.ReadAt(b, byteOff+int64(i)*4); err != nil {
+			return scratch, err
 		}
 		for j := range dst[i:end] {
 			dst[i+j] = math.Float32frombits(binary.LittleEndian.Uint32(b[j*4:]))
 		}
 	}
-	return nil
+	return scratch, nil
 }

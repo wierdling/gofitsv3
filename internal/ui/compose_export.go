@@ -15,6 +15,7 @@ import (
 	"gofitsv3/internal/debuglog"
 	"gofitsv3/internal/export"
 	"gofitsv3/internal/models"
+	"gofitsv3/internal/mosaic"
 	"gofitsv3/internal/processing"
 	"gofitsv3/internal/utils"
 )
@@ -75,12 +76,26 @@ func (ws *composeWorkspace) saveChannelGray(idx int) {
 		_ = uc.Close()
 
 		format := ws.detectExportFormat(path)
-		stretched, _ := processing.StretchForDisplay(ws.imgs[idx])
-		gray := processing.ToGrayRGBA(stretched, make([]byte, len(stretched.Pixels)))
+		if ws.imgs[idx] == nil {
+			return
+		}
+		// Freeze the channel's settings now; stretch and encode in the
+		// background so a large channel does not freeze the window.
+		img := *ws.imgs[idx]
 		showExportOptionsDialog(format, ws.win, func(opts export.Options) {
-			if err := export.FromImage(path, gray, format, opts); err != nil {
-				dialog.ShowError(err, ws.win)
-			}
+			job := startUIJob(&ws.modalJobs, "Exporting", "Writing "+filepath.Base(path)+"…", ws.win)
+			go func() {
+				stretched, _ := processing.StretchForDisplay(&img)
+				// A nil mask renders plain gray, as the all-zero mask did.
+				err := export.FromImage(path, processing.ToGrayRGBA(stretched, nil), format, opts)
+				mosaic.ReleaseMemory()
+				fyne.Do(func() {
+					if err != nil {
+						dialog.ShowError(err, ws.win)
+					}
+				})
+				job.finish(nil, nil)
+			}()
 		})
 	}, ws.win)
 	save.SetFileName(fmt.Sprintf("channel_%d_gray.png", idx+1))
@@ -216,6 +231,8 @@ func (ws *composeWorkspace) saveExportRGB(large bool, finalBuf []byte, largePath
 				if err == nil {
 					debuglog.Log(fmt.Sprintf("exportRGB: wrote composite %s", path))
 				}
+				// The full-resolution export buffers are garbage now.
+				mosaic.ReleaseMemory()
 				// Report write errors even after Cancel: the file may be partial.
 				fyne.Do(func() {
 					if err != nil && !errors.Is(err, context.Canceled) {

@@ -505,22 +505,6 @@ func TestComposeDiskPreviewUsesRGBOutputOrderAndByteScaleLevels(t *testing.T) {
 	}
 }
 
-func TestComposeDiskWeightedRejectsLRGB(t *testing.T) {
-	dir := t.TempDir()
-	paths := [3]string{filepath.Join(dir, "b.bin"), filepath.Join(dir, "g.bin"), filepath.Join(dir, "r.bin")}
-	for _, p := range paths {
-		writeDiskComposeFixture(t, p, .5)
-	}
-	out := [3]string{filepath.Join(dir, "r-out.bin"), filepath.Join(dir, "g-out.bin"), filepath.Join(dir, "b-out.bin")}
-	channels := [3]DiskChannel{diskComposeTestChannel(paths[0]), diskComposeTestChannel(paths[1]), diskComposeTestChannel(paths[2])}
-	for _, mode := range []models.ComposeMode{"", models.ComposeModeAuto, models.ComposeModeWeighted, models.ComposeModeArtistic} {
-		_, err := ComposeDisk(context.Background(), DiskComposeRequest{Channels: channels, CompositionMode: mode, LRGB: models.LRGBSettings{Enabled: true}, Output: out})
-		if err == nil || !strings.Contains(err.Error(), "does not support LRGB") {
-			t.Fatalf("mode %q error = %v, want actionable LRGB rejection", mode, err)
-		}
-	}
-}
-
 func TestComposeDiskWeightedKeepsDuplicateArtifactIdentities(t *testing.T) {
 	dir := t.TempDir()
 	base := filepath.Join(dir, "base.bin")
