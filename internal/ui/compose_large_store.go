@@ -663,6 +663,9 @@ func (s *composeLargeStore) ReplaceFromFITS(slot, srcPath, hduName, extver strin
 		if err = fitsio.CopySelectedHDUToRawFloat32Artifact(srcPath, hduName, extver, tmpPath); err != nil {
 			return err
 		}
+		if err = fillRawArtifactHoles(tmpPath); err != nil {
+			return err
+		}
 		r, err := fitsio.OpenFloat32ArtifactReadOnly(tmpPath)
 		if err != nil {
 			return err

@@ -359,36 +359,41 @@ func buildSharedScaleChannelHistograms(channelPixels [3][]float32, channelStats 
 
 func applyComposePreviewData(data composePreviewData, views []*viewport, pushHist func([3]histogram.Stats)) {
 	for i := 0; i < 4 && i < len(views); i++ {
-		if views[i] == nil {
-			continue
-		}
-		item := data.Views[i]
-		if item.Image == nil {
-			item.Image = blankImg()
-		}
-		views[i].image.Image = item.Image
-		views[i].origW, views[i].origH = item.OrigW, item.OrigH
-		views[i].bins = item.Bins
-		views[i].histMax = item.HistMax
-		views[i].blackBox.SetValue(item.Black)
-		views[i].whiteBox.SetValue(item.White)
-		if views[i].StatsLabel != nil {
-			if item.StatsText == "" {
-				item.StatsText = "Sky --  μ --  σ --"
-			}
-			views[i].StatsLabel.SetText(item.StatsText)
-		}
-		views[i].SetFilterText(item.FilterText)
-		views[i].histogram.Refresh()
-		if views[i].zoomLabel.Selected == "fit" {
-			views[i].zoom = views[i].fitZoom()
-		}
-		views[i].applyZoom()
-		views[i].image.Refresh()
+		applyComposeViewportPreview(data.Views[i], views[i])
 	}
 	if pushHist != nil {
 		pushHist(data.RGBStats)
 	}
+}
+
+// applyComposeViewportPreview installs one viewport's preview. Must run on the
+// UI goroutine.
+func applyComposeViewportPreview(item composeViewportPreview, v *viewport) {
+	if v == nil {
+		return
+	}
+	if item.Image == nil {
+		item.Image = blankImg()
+	}
+	v.image.Image = item.Image
+	v.origW, v.origH = item.OrigW, item.OrigH
+	v.bins = item.Bins
+	v.histMax = item.HistMax
+	v.blackBox.SetValue(item.Black)
+	v.whiteBox.SetValue(item.White)
+	if v.StatsLabel != nil {
+		if item.StatsText == "" {
+			item.StatsText = "Sky --  μ --  σ --"
+		}
+		v.StatsLabel.SetText(item.StatsText)
+	}
+	v.SetFilterText(item.FilterText)
+	v.histogram.Refresh()
+	if v.zoomLabel.Selected == "fit" {
+		v.zoom = v.fitZoom()
+	}
+	v.applyZoom()
+	v.image.Refresh()
 }
 
 // Updated signature to expect an array of histogram.Stats structs

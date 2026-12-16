@@ -7,6 +7,13 @@ import (
 	"image"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/widget"
 
 	"gofitsv3/internal/astroio"
 	"gofitsv3/internal/fitsio"
@@ -14,6 +21,117 @@ import (
 	"gofitsv3/internal/processing"
 	"gofitsv3/internal/stretch"
 )
+
+// composeHoleFillPreferenceKey stores the largest NaN group, in pixels, that
+// Compose fills when it loads an image. 0 turns the fill off.
+const composeHoleFillPreferenceKey = "compose.fillHolesMaxPixels"
+
+// composeHoleFillDefault and composeHoleFillMax bound the hole-fill setting.
+// The maximum keeps the large-file band context (maxGroup+1 rows above and
+// below each band) to a bounded amount of memory.
+const (
+	composeHoleFillDefault = 25
+	composeHoleFillMax     = 500
+)
+
+// composeHoleFillPixels is the current hole-fill limit. The loaders run on
+// worker goroutines, so the UI publishes the setting here.
+var composeHoleFillPixels atomic.Int64
+
+func init() { composeHoleFillPixels.Store(composeHoleFillDefault) }
+
+// parseComposeHoleFill reads the hole-fill entry: a whole number of pixels
+// from 0 (off) to composeHoleFillMax.
+func parseComposeHoleFill(text string) (int, bool) {
+	n, err := strconv.Atoi(strings.TrimSpace(text))
+	if err != nil || n < 0 || n > composeHoleFillMax {
+		return 0, false
+	}
+	return n, true
+}
+
+// newComposeHoleFillControl restores the saved hole-fill limit and returns
+// the entry that edits it. A change applies to images loaded afterwards.
+func newComposeHoleFillControl(prefs fyne.Preferences) fyne.CanvasObject {
+	n, ok := parseComposeHoleFill(strconv.Itoa(prefs.IntWithFallback(composeHoleFillPreferenceKey, composeHoleFillDefault)))
+	if !ok {
+		n = composeHoleFillDefault
+	}
+	composeHoleFillPixels.Store(int64(n))
+	entry := widget.NewEntry()
+	entry.SetText(strconv.Itoa(n))
+	entry.Validator = func(s string) error {
+		if _, ok := parseComposeHoleFill(s); !ok {
+			return fmt.Errorf("enter 0 to %d", composeHoleFillMax)
+		}
+		return nil
+	}
+	entry.OnChanged = func(s string) {
+		if v, ok := parseComposeHoleFill(s); ok {
+			composeHoleFillPixels.Store(int64(v))
+			prefs.SetInt(composeHoleFillPreferenceKey, v)
+		}
+	}
+	return container.NewHBox(
+		widget.NewLabel("Fill NaN holes up to"),
+		container.NewGridWrap(fyne.NewSize(70, entry.MinSize().Height), entry),
+		widget.NewLabel("px on load (0 = off)"),
+	)
+}
+
+// fillComposeHoles fills small NaN groups of a fully loaded plane.
+func fillComposeHoles(data *fitsio.ImageData) {
+	processing.FillSmallNaNHoles(data.Pixels, data.Width, data.Height, int(composeHoleFillPixels.Load()))
+}
+
+// fillRawArtifactHoles fills small NaN groups of a raw float32 artifact in
+// bands, so a large-file plane is never held whole. Each band carries
+// maxGroup+1 rows of context on both sides (see FillSmallNaNHolesBand). The
+// artifact is rewritten to a sibling file that then replaces it.
+func fillRawArtifactHoles(path string) error {
+	maxGroup := int(composeHoleFillPixels.Load())
+	if maxGroup <= 0 {
+		return nil
+	}
+	src, err := fitsio.OpenFloat32ArtifactReadOnly(path)
+	if err != nil {
+		return err
+	}
+	w, h := src.Width, src.Height
+	tmp := path + ".holes"
+	dst, err := fitsio.CreateFloat32Artifact(tmp, w, h)
+	if err != nil {
+		_ = src.Close()
+		return err
+	}
+	const coreRows = 256
+	margin := maxGroup + 1
+	buf := make([]float32, w*min(h, coreRows+2*margin))
+	err = func() error {
+		for y0 := 0; y0 < h; y0 += coreRows {
+			y1 := min(y0+coreRows, h)
+			top, bottom := max(0, y0-margin), min(h, y1+margin)
+			band := buf[:w*(bottom-top)]
+			if err := src.ReadRows(top, bottom-top, band); err != nil {
+				return err
+			}
+			processing.FillSmallNaNHolesBand(band, w, bottom-top, maxGroup, top > 0, bottom < h)
+			if err := dst.WriteRows(y0, y1-y0, band[(y0-top)*w:(y1-top)*w]); err != nil {
+				return err
+			}
+		}
+		return dst.Sync()
+	}()
+	_ = src.Close()
+	if closeErr := dst.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, path)
+}
 
 // loadImagesFromPath loads all SCI extensions from a FITS file as separate LoadedImage values.
 // For multi-chip files (e.g. HST FLC), this returns one entry per SCI extension.
@@ -45,6 +163,7 @@ func loadImagesFromPath(path string) (results []*models.LoadedImage, err error) 
 		if cleaned, cleanErr := cleanHDUWithDQ(hdu, file); cleanErr == nil {
 			hdu = cleaned
 		}
+		fillComposeHoles(&hdu.Data)
 		minV, maxV := processing.AutoLevels(hdu.Data.Pixels)
 		median, sigma := processing.EstimateBackground(hdu.Data.Pixels)
 		peak := median + 10*sigma
@@ -92,6 +211,7 @@ func loadASDFImages(path string) ([]*models.LoadedImage, error) {
 	}
 	primary := fitsio.Header{Cards: meta.Cards}
 	data := fitsio.ImageData{Width: plane.Width, Height: plane.Height, Pixels: plane.Data}
+	fillComposeHoles(&data)
 	minV, maxV := processing.AutoLevels(data.Pixels)
 	median, sigma := processing.EstimateBackground(data.Pixels)
 	peak := median + 10*sigma
@@ -169,6 +289,9 @@ func stageComposeLargeReset(ctx context.Context, store *composeLargeStore, imgs 
 			raw := filepath.Join(store.root, fmt.Sprintf("%s-reset-source.tmp", slot))
 			defer os.Remove(raw)
 			if err := fitsio.CopySelectedHDUToRawFloat32Artifact(img.Path, name, extver, raw); err != nil {
+				return err
+			}
+			if err := fillRawArtifactHoles(raw); err != nil {
 				return err
 			}
 			src, err := fitsio.OpenFloat32ArtifactReadOnly(raw)

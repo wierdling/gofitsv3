@@ -295,6 +295,7 @@ Experimental: the desktop entries are shown only with the `star-tools` feature f
 - Blinks any chosen set of two or more base channels and colored overlays and allows the blink set to be changed.
 - Offers an opt-in disk-backed large-file mode that streams processing artifacts instead of retaining full channel arrays in memory, including weighted multi-channel mixing with bounded row processing.
 - **Current limitation:** Blink is disabled in disk-backed large-file mode.
+- Fills small groups of NaN pixels (detector bad pixels, drizzle holes with no coverage) when a channel or layer is loaded, growing values in from the finite neighbours; groups larger than the "Fill NaN holes up to N px" setting (default 25, 0 = off, max 500), such as mosaic borders and chip gaps, stay NaN. Applies to channel, layer, filter-set, project and reset loads in normal and disk-backed Compose; the setting is an app preference and affects images loaded after it changes. The saved mosaic files are not changed.
 - Can disable live composite construction to reduce processing load while adjusting channels.
 
 ### Projects and output

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"image/color"
+	"math"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -206,7 +207,20 @@ func channelControls(label string, col color.Color, idx int, imgs []*models.Load
 		views[idx].blackBox.SetValue(v)
 		syncingBlackBg = false
 	}
+	// Black/White are clip-overlay levels stored on the channel. Commit edits to
+	// the channel immediately; otherwise the next refresh rewrites the boxes from
+	// the stored levels and silently discards the typed value. Programmatic
+	// SetValue calls echo the stored level rounded to the entry's precision, so
+	// they are ignored rather than truncating the stored value.
+	commitClipLevel := func(stored *float64, entry *NumberEntry, v float64) {
+		if math.Abs(v-*stored) > 0.5*math.Pow10(-entry.Decimals) {
+			*stored = v
+		}
+	}
 	views[idx].blackBox.OnChanged = func(v float64) {
+		if imgs[idx] != nil {
+			commitClipLevel(&imgs[idx].Black, views[idx].blackBox, v)
+		}
 		if !blackBgLocked || syncingBlackBg {
 			return
 		}
@@ -223,6 +237,9 @@ func channelControls(label string, col color.Color, idx int, imgs []*models.Load
 		syncingWhitePeak = false
 	}
 	views[idx].whiteBox.OnChanged = func(v float64) {
+		if imgs[idx] != nil {
+			commitClipLevel(&imgs[idx].White, views[idx].whiteBox, v)
+		}
 		if !whitePeakLocked || syncingWhitePeak {
 			return
 		}

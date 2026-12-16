@@ -121,10 +121,21 @@ func (ws *composeWorkspace) startGeneration(onDone func()) {
 					break
 				}
 				if p := largePreviewSnapshot[i]; p != nil {
-					data.Views[i] = composeViewportPreview{Image: p, OrigW: imgSnapshot[i].HDU.Data.Width, OrigH: imgSnapshot[i].HDU.Data.Height, StatsText: "Disk-backed preview"}
+					data.Views[i] = composeViewportPreview{Image: p, OrigW: imgSnapshot[i].HDU.Data.Width, OrigH: imgSnapshot[i].HDU.Data.Height, Black: imgSnapshot[i].Black, White: imgSnapshot[i].White, StatsText: "Disk-backed preview"}
 				}
 			}
 			if buildComposite && composeHasAllBaseChannels(imgSnapshot) {
+				// The disk composite can take a long time; publish the channel
+				// previews now instead of holding them until it finishes.
+				channelViews := data.Views
+				fyne.Do(func() {
+					if !ws.renderGen.current(seq) || ctx.Err() != nil {
+						return
+					}
+					for i := 0; i < 3 && i < len(ws.viewports); i++ {
+						applyComposeViewportPreview(channelViews[i], ws.viewports[i])
+					}
+				})
 				b, w, h, s, e := ws.composeRGB(ctx, in, nil)
 				if e == nil && len(b) > 0 {
 					data.RGBStats = s

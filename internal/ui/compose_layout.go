@@ -161,6 +161,7 @@ func (ws *composeWorkspace) buildLayout() fyne.CanvasObject {
 		container.NewHBox(ws.sharedHistCheck, widget.NewLabel("Shared histogram scale")),
 		ws.histScaleStatus,
 		container.NewHBox(ws.largeFilesCheck, widget.NewLabel("Disk-backed large files (slow)")),
+		newComposeHoleFillControl(ws.app.Preferences()),
 		container.NewHBox(ws.blinkCheck, widget.NewLabel("Blink filters")),
 		widget.NewButton("Choose channels...", ws.chooseBlinkChannels),
 		ws.blinkStatus,
