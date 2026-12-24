@@ -4,6 +4,9 @@ Open TODO lists and the state of multi-session work. Plans themselves live in `P
 
 ## In progress
 
+### Science tab (plan 2026-12-24)
+Plan: `docs/science-tab-plan.md`, 20 steps (1-19 plus 11a) in six parts; no step implemented. Version 1: aperture photometry with errors, AB/ST magnitudes, TAN sky coordinates and ECSV/CSV/FITS-table catalogs from a linear drizzle result, in a new `internal/science` package, `cmd/photom`, and a Science tab behind `features.ScienceTab` (default off until the user validates against photutils in step 19). Mosaic gains provenance cards, a corrected `BUNIT`, and an optional propagated `ERR` plane. Steps 2 and 16 are tagged hard (unit handling, drizzle kernels). The plan's decisions were confirmed by the user on 2026-12-24 (flag off until validated, FITS table export added, `EXPTIME` untouched, tab after Examine, error plane opt-in).
+
 ### Alignment results review (implemented 2026-12-12)
 Plan: `docs/alignment-review-plan.md` (all 7 steps implemented; not yet tried in the running app). Tabbed results (Failed / Needs review / Succeeded / Coverage), run-relative review triggers, stepping blink review window with star stamps and residual plot.
 

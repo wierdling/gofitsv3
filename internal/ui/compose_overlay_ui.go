@@ -671,8 +671,7 @@ func (ws *composeWorkspace) gatherLegendEntries() []legendEntry {
 		}
 	}
 	for _, l := range ws.overlayLayers {
-		// A luminance layer contributes no colour, so it has no legend row.
-		if l == nil || l.win == nil || l.settings.IsLuminance() {
+		if l == nil || l.win == nil {
 			continue
 		}
 		path, filter := "", ""
@@ -688,11 +687,24 @@ func (ws *composeWorkspace) gatherLegendEntries() []legendEntry {
 			name:   name,
 			filter: filter,
 			path:   path,
-			color:  color.RGBA{R: l.settings.ColorR, G: l.settings.ColorG, B: l.settings.ColorB, A: 255},
+			color:  overlayLegendColor(l.settings),
 		})
 	}
 	sortLegendEntriesByHue(entries)
 	return entries
+}
+
+// legendLuminanceColor is the neutral swatch for a luminance layer. It has no
+// hue, so sortLegendEntriesByHue places it first, as the L in LRGB.
+var legendLuminanceColor = color.RGBA{R: 235, G: 235, B: 235, A: 255}
+
+// overlayLegendColor returns the legend swatch for an overlay layer: its blend
+// colour, or a neutral swatch for a luminance layer, which adds no colour.
+func overlayLegendColor(s models.OrangeLayerState) color.RGBA {
+	if s.IsLuminance() {
+		return legendLuminanceColor
+	}
+	return color.RGBA{R: s.ColorR, G: s.ColorG, B: s.ColorB, A: 255}
 }
 
 func (ws *composeWorkspace) showColorLegend() {
