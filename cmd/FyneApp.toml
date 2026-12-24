@@ -4,5 +4,5 @@ Website = "https://example.com"
 Icon = "../assets/icon.png"
 Name = "GoFitsV3"
 ID = "com.jameslong.gofitsv3"
-Version = "0.1.0"
+Version = "0.3.0"
 Build = 5
